@@ -4695,7 +4695,7 @@ fn lift_x64_instruction(
                 let operand = if let Some(imm) = parse_x64_imm(&src) {
                     Operand::Constant(imm)
                 } else if src.contains('[') {
-                    x64_address(&src, func, block)
+                    x64_address(&src, func, block, addr)
                 } else {
                     lookup_or_symbol(func, &x64_canonical_register(&src), block)
                 };
@@ -4801,10 +4801,11 @@ fn lift_x64_instruction(
                         func.define(&dst, block, SsaOp::Copy { src: value }, addr);
                     }
                 } else if dst.contains('[') {
+                    let address = x64_address(&dst, func, block, addr);
                     func.push_inst(
                         block,
                         SsaOp::Store {
-                            addr: x64_address(&dst, func, block),
+                            addr: address,
                             value: operand,
                         },
                         addr,
@@ -4834,7 +4835,7 @@ fn lift_x64_instruction(
                 let src_raw = extract_x64_src(text).unwrap_or_default();
                 let dst_width = x64_destination_width(&dst_raw);
                 let dst = x64_canonical_register(&dst_raw);
-                let src = x64_operand(&src_raw, func, block);
+                let src = x64_operand(&src_raw, func, block, addr);
                 let old = lookup_or_symbol(func, &dst, block);
                 let jcc = format!("j{}", &op[4..]);
                 let cond = materialize_x64_condition(func, block, &jcc, addr);
@@ -4885,11 +4886,11 @@ fn lift_x64_instruction(
             let dst = extract_x64_dest(text).unwrap_or_else(|| "__cmp".to_string());
             let src = extract_x64_src(text).unwrap_or_default();
             let lhs = if dst.contains('[') {
-                x64_address(&dst, func, block)
+                x64_address(&dst, func, block, addr)
             } else {
                 lookup_or_symbol(func, &x64_canonical_register(&dst), block)
             };
-            let rhs = x64_operand(&src, func, block);
+            let rhs = x64_operand(&src, func, block, addr);
             func.define(
                 "__cmp",
                 block,
@@ -5218,8 +5219,8 @@ fn lift_x64_binop(text: &str, kind: BinOpKind, block: BlockId, func: &mut SsaFun
     if kind == BinOpKind::Mul
         && let Some(src2) = parts.next()
     {
-        let lhs = x64_operand(src1, func, block);
-        let rhs = x64_operand(src2, func, block);
+        let lhs = x64_operand(src1, func, block, addr);
+        let rhs = x64_operand(src2, func, block, addr);
         if dst_is_memory {
             let product = func.push_inst(
                 block,
@@ -5230,10 +5231,11 @@ fn lift_x64_binop(text: &str, kind: BinOpKind, block: BlockId, func: &mut SsaFun
                 },
                 addr,
             );
+            let address = x64_address(&dst, func, block, addr);
             func.push_inst(
                 block,
                 SsaOp::Store {
-                    addr: x64_address(&dst, func, block),
+                    addr: address,
                     value: Operand::Value(product),
                 },
                 addr,
@@ -5254,12 +5256,13 @@ fn lift_x64_binop(text: &str, kind: BinOpKind, block: BlockId, func: &mut SsaFun
         }
         return;
     }
-    let rhs = x64_operand(src1, func, block);
+    let rhs = x64_operand(src1, func, block, addr);
     if dst_is_memory {
+        let address = x64_address(&dst, func, block, addr);
         func.push_inst(
             block,
             SsaOp::Store {
-                addr: x64_address(&dst, func, block),
+                addr: address,
                 value: rhs,
             },
             addr,
@@ -5290,19 +5293,71 @@ fn lift_x64_binop(text: &str, kind: BinOpKind, block: BlockId, func: &mut SsaFun
     }
 }
 
-fn x64_address(token: &str, func: &SsaFunction, block: BlockId) -> Operand {
-    let base = x64_canonical_register(&x64_mem_base(token));
+fn x64_address(token: &str, func: &mut SsaFunction, block: BlockId, addr: u64) -> Operand {
+    let (base_name, index_name, scale, offset) = parse_x64_lea_terms(token);
+    let Some(index_name) = index_name else {
+        if let Some(base_name) = base_name {
+            let base = x64_canonical_register(&base_name);
+            return Operand::Deref {
+                base: Box::new(lookup_or_symbol(func, &base, block)),
+                offset,
+            };
+        }
+        return Operand::Deref {
+            base: Box::new(Operand::Constant(0)),
+            offset,
+        };
+    };
+    let mut value = match base_name {
+        Some(base_name) => lookup_or_symbol(func, &x64_canonical_register(&base_name), block),
+        None => Operand::Constant(0),
+    };
+    let mut index = lookup_or_symbol(func, &x64_canonical_register(&index_name), block);
+    if scale != 1 {
+        let scaled = func.push_inst(
+            block,
+            SsaOp::BinOp {
+                kind: BinOpKind::Mul,
+                lhs: index,
+                rhs: Operand::Constant(scale),
+            },
+            addr,
+        );
+        index = Operand::Value(scaled);
+    }
+    let sum = func.push_inst(
+        block,
+        SsaOp::BinOp {
+            kind: BinOpKind::Add,
+            lhs: value,
+            rhs: index,
+        },
+        addr,
+    );
+    value = Operand::Value(sum);
+    if offset != 0 {
+        let sum = func.push_inst(
+            block,
+            SsaOp::BinOp {
+                kind: BinOpKind::Add,
+                lhs: value,
+                rhs: Operand::Constant(offset),
+            },
+            addr,
+        );
+        value = Operand::Value(sum);
+    }
     Operand::Deref {
-        base: Box::new(lookup_or_symbol(func, &base, block)),
-        offset: x64_mem_offset(token),
+        base: Box::new(value),
+        offset: 0,
     }
 }
 
-fn x64_operand(token: &str, func: &SsaFunction, block: BlockId) -> Operand {
+fn x64_operand(token: &str, func: &mut SsaFunction, block: BlockId, addr: u64) -> Operand {
     if let Some(imm) = parse_x64_imm(token) {
         Operand::Constant(imm)
     } else if token.contains('[') {
-        x64_address(token, func, block)
+        x64_address(token, func, block, addr)
     } else {
         lookup_or_symbol(func, &x64_canonical_register(token), block)
     }
@@ -5348,16 +5403,6 @@ fn parse_x64_imm(token: &str) -> Option<i64> {
         return i64::from_str_radix(hex, 16).ok().map(|v| -v);
     }
     token.parse().ok()
-}
-
-fn x64_mem_inner(mem: &str) -> &str {
-    let trimmed = mem.trim();
-    let start = trimmed.find('[').unwrap_or(0);
-    let end = trimmed
-        .rfind(']')
-        .map(|index| index + 1)
-        .unwrap_or(trimmed.len());
-    trimmed[start..end].trim()
 }
 
 fn x64_source_width(src: &str) -> u32 {
@@ -5481,34 +5526,14 @@ fn x64_apply_write_width(
     Operand::Value(merged)
 }
 
-fn x64_mem_base(mem: &str) -> String {
-    let inner = x64_mem_inner(mem)
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim();
-    let base = inner.split(['+', '-', '*']).next().unwrap_or(inner).trim();
-    base.to_string()
-}
-
-fn x64_mem_offset(mem: &str) -> i64 {
-    let inner = x64_mem_inner(mem)
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim();
-    if let Some(idx) = inner.find('+') {
-        return parse_x64_imm(inner[idx + 1..].trim()).unwrap_or(0);
-    }
-    if let Some(idx) = inner.find('-')
-        && idx > 0
-    {
-        return -parse_x64_imm(inner[idx + 1..].trim()).unwrap_or(0);
-    }
-    0
-}
-
 fn parse_x64_lea_terms(src: &str) -> (Option<String>, Option<String>, i64, i64) {
-    let inner = src
-        .trim()
+    let trimmed = src.trim();
+    let bracket_start = trimmed.find('[').unwrap_or(0);
+    let bracket_end = trimmed
+        .rfind(']')
+        .map(|index| index + 1)
+        .unwrap_or(trimmed.len());
+    let inner = trimmed[bracket_start..bracket_end]
         .trim_start_matches('[')
         .trim_end_matches(']')
         .replace(' ', "");

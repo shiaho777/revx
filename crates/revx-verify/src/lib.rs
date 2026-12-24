@@ -688,8 +688,7 @@ impl RawMachine {
 
     fn read_x64_operand(&self, operand: &str) -> Result<i64> {
         if operand.contains('[') {
-            let (base, offset) = parse_x64_memory_operand(operand)?;
-            let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
+            let address = self.x64_memory_address(operand)?;
             Ok(self.load_memory(address))
         } else if let Some(imm) = parse_x64_immediate(operand) {
             Ok(imm)
@@ -700,13 +699,57 @@ impl RawMachine {
 
     fn write_x64_operand(&mut self, operand: &str, value: i64) -> Result<()> {
         if operand.contains('[') {
-            let (base, offset) = parse_x64_memory_operand(operand)?;
-            let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
+            let address = self.x64_memory_address(operand)?;
             self.store_memory(address, value);
         } else {
             self.set(operand, value);
         }
         Ok(())
+    }
+
+    fn x64_memory_address(&self, mem: &str) -> Result<u64> {
+        let trimmed = mem.trim();
+        let start = trimmed
+            .find('[')
+            .with_context(|| format!("invalid x64 memory operand: {mem}"))?;
+        let end = trimmed[start..]
+            .find(']')
+            .map(|offset| start + offset)
+            .with_context(|| format!("invalid x64 memory operand: {mem}"))?;
+        let inner = trimmed[start + 1..end].replace(' ', "");
+        let mut terms = Vec::new();
+        let mut term_start = 0usize;
+        for (index, character) in inner.char_indices() {
+            if index > 0 && (character == '+' || character == '-') {
+                terms.push(inner[term_start..index].to_string());
+                term_start = index;
+            }
+        }
+        if term_start < inner.len() {
+            terms.push(inner[term_start..].to_string());
+        }
+        let mut total = 0i64;
+        for term in terms {
+            let (sign, term) = if let Some(rest) = term.strip_prefix('-') {
+                (-1i64, rest.to_string())
+            } else if let Some(rest) = term.strip_prefix('+') {
+                (1i64, rest.to_string())
+            } else {
+                (1i64, term)
+            };
+            let value = if let Some((register, scale)) = term.split_once('*') {
+                let scale = scale
+                    .parse::<i64>()
+                    .with_context(|| format!("invalid x64 scale in {mem}"))?;
+                self.get(register)?.wrapping_mul(scale)
+            } else if let Some(imm) = parse_x64_immediate(&term) {
+                imm
+            } else {
+                self.get(&term)?
+            };
+            total = total.wrapping_add(sign.wrapping_mul(value));
+        }
+        Ok(total as u64)
     }
 
     fn eval_lea(&self, src: &str) -> Result<i64> {
@@ -905,38 +948,6 @@ fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
         None => 0,
     };
     Ok((base, offset))
-}
-
-fn parse_x64_memory_operand(mem: &str) -> Result<(String, i64)> {
-    let trimmed = mem.trim();
-    let start = trimmed
-        .find('[')
-        .with_context(|| format!("invalid x64 memory operand: {mem}"))?;
-    let end = trimmed[start..]
-        .find(']')
-        .map(|offset| start + offset)
-        .with_context(|| format!("invalid x64 memory operand: {mem}"))?;
-    let inner = &trimmed[start + 1..end];
-    let inner = inner.replace(' ', "");
-    if inner.contains('*') || inner.contains(',') {
-        bail!("unsupported x64 memory operand: {mem}");
-    }
-    let split = inner
-        .char_indices()
-        .find(|(index, character)| *index > 0 && (*character == '+' || *character == '-'))
-        .map(|(index, _)| index)
-        .unwrap_or(inner.len());
-    let base = inner[..split].trim();
-    if base.is_empty() {
-        bail!("x64 memory operand missing base: {mem}");
-    }
-    let offset = if split < inner.len() {
-        parse_x64_immediate(&inner[split..])
-            .with_context(|| format!("invalid x64 offset: {mem}"))?
-    } else {
-        0
-    };
-    Ok((base.to_string(), offset))
 }
 
 fn split_x64_operands(rest: &str) -> Vec<String> {
@@ -1829,6 +1840,40 @@ mod tests {
             TestVector {
                 args: vec![5, 3, 10],
                 expected: Some(23),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_scaled_index_memory_operand() {
+        let func = function(
+            "x64_indexed_memory",
+            &[
+                "push rbp",
+                "mov rbp, rsp",
+                "mov [rbp - 24], rdx",
+                "mov [rbp - 16], rsi",
+                "lea rcx, [rbp - 24]",
+                "mov rax, [rcx + rdi*8]",
+                "pop rbp",
+                "ret",
+            ],
+            vec![
+                variable("index", "rdi"),
+                variable("slot1", "rsi"),
+                variable("slot0", "rdx"),
+            ],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![0, 20, 30],
+                expected: Some(30),
+            },
+            TestVector {
+                args: vec![1, 20, 30],
+                expected: Some(20),
             },
         ];
         let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
