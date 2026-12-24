@@ -4923,6 +4923,49 @@ fn lift_x64_instruction(
                 addr,
             );
         }
+        "inc" | "dec" => {
+            if let Some(dst_raw) = extract_x64_dest(text) {
+                let dst_width = x64_destination_width(&dst_raw);
+                let dst = x64_canonical_register(&dst_raw);
+                let old = lookup_or_symbol(func, &dst, block);
+                let result = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: if opcode == "inc" {
+                            BinOpKind::Add
+                        } else {
+                            BinOpKind::Sub
+                        },
+                        lhs: old.clone(),
+                        rhs: Operand::Constant(1),
+                    },
+                    addr,
+                );
+                let value = x64_apply_write_width(
+                    func,
+                    block,
+                    &dst,
+                    dst_width,
+                    Operand::Value(result),
+                    addr,
+                );
+                func.define(&dst, block, SsaOp::Copy { src: value }, addr);
+                func.define(
+                    "__cmp",
+                    block,
+                    SsaOp::BinOp {
+                        kind: if opcode == "inc" {
+                            BinOpKind::Add
+                        } else {
+                            BinOpKind::Sub
+                        },
+                        lhs: old,
+                        rhs: Operand::Constant(1),
+                    },
+                    addr,
+                );
+            }
+        }
         "idiv" => {
             let src_raw = text
                 .split_once(' ')

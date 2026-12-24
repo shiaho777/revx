@@ -868,6 +868,16 @@ impl RawMachine {
                 self.set("rax", dividend.wrapping_div(divisor));
                 self.set("rdx", dividend.wrapping_rem(divisor));
             }
+            "inc" | "dec" => {
+                let dst = args.first().context("inc/dec missing dst")?;
+                let old = self.read_x64_operand(dst)?;
+                let value = if opcode == "inc" {
+                    old.wrapping_add(1)
+                } else {
+                    old.wrapping_sub(1)
+                };
+                self.write_x64_operand(dst, value)?;
+            }
             "lea" => {
                 let dst = args.first().context("lea missing dst")?;
                 let src = args.get(1).context("lea missing src")?;
@@ -2512,6 +2522,21 @@ mod tests {
         let vectors = vec![TestVector {
             args: Vec::new(),
             expected: Some(-1),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 64);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_inc_and_dec() {
+        let func = function(
+            "x64_inc_dec",
+            &["mov rax, rdi", "inc rax", "inc rax", "dec rax", "ret"],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![5],
+            expected: Some(6),
         }];
         let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 64);
         assert_eq!(result.status, "verified", "{result:?}");
