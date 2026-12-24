@@ -139,13 +139,21 @@ fn generate_arm64(iteration: u64, rng: &mut Rng) -> Function {
     let mut address = 0x1000u64;
     for _ in 0..op_count {
         let dst = regs[rng.below(regs.len())];
-        let choice = rng.below(12);
+        let choice = rng.below(16);
         if choice == 0 {
             let src = regs[rng.below(regs.len())];
             instructions.push((address, format!("mov {dst}, {src}")));
         } else if choice == 1 {
             let src = regs[rng.below(regs.len())];
             instructions.push((address, format!("neg {dst}, {src}")));
+        } else if choice >= 14 {
+            let offset = rng.below(8) * 8;
+            if choice == 14 {
+                let src = regs[rng.below(regs.len())];
+                instructions.push((address, format!("str {src}, [sp, #{offset}]")));
+            } else {
+                instructions.push((address, format!("ldr {dst}, [sp, #{offset}]")));
+            }
         } else {
             let op = ops[rng.below(ops.len())];
             let lhs = regs[rng.below(regs.len())];

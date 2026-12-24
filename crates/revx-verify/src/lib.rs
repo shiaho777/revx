@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 pub mod fuzz;
 
+const STACK_BASE: u64 = 0x10_0000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestVector {
     #[serde(default)]
@@ -66,6 +68,7 @@ pub fn default_vectors(argument_count: usize) -> Vec<TestVector> {
 struct RawMachine {
     arch: Architecture,
     regs: HashMap<String, i64>,
+    memory: HashMap<u64, i64>,
     flag_n: bool,
     flag_z: bool,
     flag_c: bool,
@@ -83,9 +86,19 @@ impl RawMachine {
                 .unwrap_or_else(|| default_arg_register(arch, index).to_string());
             regs.insert(normalize_raw_register(&register), *value);
         }
+        match arch {
+            Architecture::Arm64 => {
+                regs.insert("sp".to_string(), STACK_BASE as i64);
+            }
+            Architecture::X86_64 => {
+                regs.insert("rsp".to_string(), STACK_BASE as i64);
+            }
+            _ => {}
+        }
         Ok(Self {
             arch,
             regs,
+            memory: HashMap::new(),
             flag_n: false,
             flag_z: false,
             flag_c: false,
@@ -104,6 +117,14 @@ impl RawMachine {
     fn set(&mut self, register: &str, value: i64) {
         let register = normalize_raw_register(register);
         self.regs.insert(register, value);
+    }
+
+    fn load_memory(&self, address: u64) -> i64 {
+        self.memory.get(&address).copied().unwrap_or(0)
+    }
+
+    fn store_memory(&mut self, address: u64, value: i64) {
+        self.memory.insert(address, value);
     }
 
     fn set_flags_sub(&mut self, left: i64, right: i64) {
@@ -177,6 +198,23 @@ impl RawMachine {
     }
 
     fn exec_arm64(&mut self, instruction: &Instruction, text: &str) -> Result<()> {
+        let first = text.split_whitespace().next().unwrap_or("");
+        if first == "str" || first == "ldr" {
+            let rest = text[first.len()..].trim();
+            let (reg, mem) = rest
+                .split_once(',')
+                .with_context(|| format!("arm64 {first} missing operands"))?;
+            let reg = reg.trim();
+            let (base, offset) = parse_arm64_memory_operand(mem)?;
+            let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
+            if first == "str" {
+                self.store_memory(address, self.get(reg)?);
+            } else {
+                let value = self.load_memory(address);
+                self.set(reg, value);
+            }
+            return Ok(());
+        }
         let parts = split_operands(text);
         let Some(opcode) = parts.first() else {
             return Ok(());
@@ -440,6 +478,26 @@ fn normalize_raw_register(register: &str) -> String {
     }
 }
 
+fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
+    let trimmed = mem.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .with_context(|| format!("invalid arm64 memory operand: {mem}"))?;
+    let mut parts = inner.split(',');
+    let base = parts
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .context("arm64 memory operand missing base register")?
+        .to_string();
+    let offset = match parts.next() {
+        Some(raw) => parse_immediate(raw).context("invalid arm64 memory offset")?,
+        None => 0,
+    };
+    Ok((base, offset))
+}
+
 fn default_arg_register(arch: Architecture, index: usize) -> &'static str {
     match arch {
         Architecture::Arm64 => match index {
@@ -495,6 +553,7 @@ fn is_ret(text: &str) -> bool {
 struct SsaEvaluator<'a> {
     func: &'a SsaFunction,
     values: HashMap<u32, i64>,
+    memory: HashMap<u64, i64>,
     symbols: HashMap<String, i64>,
     return_value: Option<i64>,
     steps: usize,
@@ -506,6 +565,7 @@ impl<'a> SsaEvaluator<'a> {
         Self {
             func,
             values: HashMap::new(),
+            memory: HashMap::new(),
             symbols,
             return_value: None,
             steps: 0,
@@ -529,6 +589,16 @@ impl<'a> SsaEvaluator<'a> {
             Operand::Deref { .. } => {
                 bail!("memory dereference is outside the v1 verification subset")
             }
+        }
+    }
+
+    fn eval_address(&self, operand: &Operand) -> Result<u64> {
+        match operand {
+            Operand::Deref { base, offset } => {
+                let base_value = self.eval_operand(base)?;
+                Ok((base_value as u64).wrapping_add(*offset as u64))
+            }
+            other => Ok(self.eval_operand(other)? as u64),
         }
     }
 
@@ -565,6 +635,16 @@ impl<'a> SsaEvaluator<'a> {
                         self.eval_operand(false_val)?
                     })
                 }
+                SsaOp::Load { addr } => {
+                    let address = self.eval_address(addr)?;
+                    Some(self.memory.get(&address).copied().unwrap_or(0))
+                }
+                SsaOp::Store { addr, value } => {
+                    let address = self.eval_address(addr)?;
+                    let stored = self.eval_operand(value)?;
+                    self.memory.insert(address, stored);
+                    None
+                }
                 SsaOp::Return { value } => {
                     self.return_value = match value {
                         Some(value) => Some(self.eval_operand(value)?),
@@ -572,9 +652,7 @@ impl<'a> SsaEvaluator<'a> {
                     };
                     None
                 }
-                SsaOp::Load { .. }
-                | SsaOp::Store { .. }
-                | SsaOp::Call { .. }
+                SsaOp::Call { .. }
                 | SsaOp::Branch { .. }
                 | SsaOp::Jump { .. }
                 | SsaOp::Phi { .. }
@@ -642,7 +720,7 @@ pub fn verify_function(
         tested_vectors: 0,
         mismatches: Vec::new(),
         unsupported_reasons: Vec::new(),
-        supported_subset: "single basic block; integer register arithmetic and bitwise ops; no memory loads/stores, calls, branches, or phis".to_string(),
+        supported_subset: "single basic block; integer register arithmetic and bitwise ops; ARM64 stack-relative ldr/str; no calls, branches, or phis".to_string(),
         provenance: VerificationProvenance {
             source: "differential_ir_verification".to_string(),
             basis: "independent raw instruction interpreter versus ReVX lifted SSA interpreter".to_string(),
@@ -759,6 +837,15 @@ fn build_ssa_symbols(
         let register = default_arg_register(architecture, index).to_string();
         symbols.entry(register).or_insert(*value);
     }
+    match architecture {
+        Architecture::Arm64 => {
+            symbols.insert("sp".to_string(), STACK_BASE as i64);
+        }
+        Architecture::X86_64 => {
+            symbols.insert("rsp".to_string(), STACK_BASE as i64);
+        }
+        _ => {}
+    }
     symbols
 }
 
@@ -818,6 +905,34 @@ mod tests {
         let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
         assert_eq!(result.status, "verified", "{result:?}");
         assert!(result.tested_vectors >= 4);
+    }
+
+    #[test]
+    fn verifies_arm64_stack_store_load_against_ssa() {
+        let func = function(
+            "arm_stack",
+            &[
+                "str x0, [sp, #8]",
+                "str x1, [sp, #16]",
+                "ldr x2, [sp, #8]",
+                "ldr x3, [sp, #16]",
+                "add x0, x2, x3",
+                "ret",
+            ],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![11, 31],
+                expected: Some(42),
+            },
+            TestVector {
+                args: vec![-5, 8],
+                expected: Some(3),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
     }
 
     #[test]
