@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail};
 use revx_analysis::ssa::{
-    BinOpKind, Operand, SsaFunction, SsaOp, UnaryOpKind, lift_arm64_to_ssa, lift_x64_to_ssa,
+    BinOpKind, BlockId, Operand, SsaFunction, SsaOp, UnaryOpKind, lift_arm64_to_ssa,
+    lift_x64_to_ssa,
 };
-use revx_core::{Architecture, BasicBlock, Function, Instruction, Reference, Variable};
+use revx_core::{
+    Architecture, BasicBlock, Function, Instruction, Reference, ReferenceKind, Variable,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -172,10 +175,29 @@ impl RawMachine {
         }
     }
 
-    fn run(&mut self, blocks: &[BasicBlock], ret_register: &str, max_steps: usize) -> Result<i64> {
+    fn run(
+        &mut self,
+        blocks: &[BasicBlock],
+        references: &[Reference],
+        ret_register: &str,
+        max_steps: usize,
+    ) -> Result<i64> {
         let mut steps = 0usize;
-        for block in blocks {
-            for instruction in &block.instructions {
+        let first = blocks.first().context("function has no basic blocks")?;
+        let block_by_address = blocks
+            .iter()
+            .map(|block| (block.address, block))
+            .collect::<HashMap<_, _>>();
+        let mut refs_by_from: HashMap<u64, Vec<&Reference>> = HashMap::new();
+        for reference in references {
+            refs_by_from
+                .entry(reference.from)
+                .or_default()
+                .push(reference);
+        }
+        let mut current = first;
+        'blocks: loop {
+            for instruction in &current.instructions {
                 steps += 1;
                 if steps > max_steps {
                     bail!("instruction step limit {max_steps} exceeded");
@@ -187,14 +209,82 @@ impl RawMachine {
                 if is_ret(text) {
                     return self.get(ret_register);
                 }
+                if self.arch == Architecture::Arm64 {
+                    let refs = refs_by_from
+                        .get(&instruction.address)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if let Some(target) = self.arm64_branch_target(text, refs)? {
+                        current = block_by_address.get(&target).with_context(|| {
+                            format!("branch target {target:#x} is not a basic block")
+                        })?;
+                        continue 'blocks;
+                    }
+                }
                 match self.arch {
                     Architecture::Arm64 => self.exec_arm64(instruction, text)?,
                     Architecture::X86_64 => self.exec_x64(instruction, text)?,
                     other => bail!("unsupported architecture for raw execution: {other:?}"),
                 }
             }
+            current = blocks
+                .iter()
+                .filter(|block| block.address > current.address)
+                .min_by_key(|block| block.address)
+                .context("block has no fallthrough and no branch target")?;
         }
-        self.get(ret_register)
+    }
+
+    fn arm64_branch_target(&self, text: &str, references: &[&Reference]) -> Result<Option<u64>> {
+        let opcode = text.split_whitespace().next().unwrap_or("");
+        if opcode == "b" {
+            return Ok(references
+                .iter()
+                .find(|reference| {
+                    matches!(reference.kind, ReferenceKind::Jump | ReferenceKind::Branch)
+                })
+                .map(|reference| reference.to));
+        }
+        if opcode == "cbz" || opcode == "cbnz" {
+            let register = text
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .trim_end_matches(',');
+            let value = self.get(register)?;
+            let taken = if opcode == "cbz" {
+                value == 0
+            } else {
+                value != 0
+            };
+            return Ok(self.select_branch_target(references, taken));
+        }
+        if let Some(condition) = opcode.strip_prefix("b.") {
+            let taken = self.eval_cond(condition);
+            return Ok(self.select_branch_target(references, taken));
+        }
+        Ok(None)
+    }
+
+    fn select_branch_target(&self, references: &[&Reference], taken: bool) -> Option<u64> {
+        let primary = if taken {
+            ReferenceKind::BranchTrue
+        } else {
+            ReferenceKind::BranchFalse
+        };
+        references
+            .iter()
+            .find(|reference| reference.kind == primary)
+            .or_else(|| {
+                (!taken)
+                    .then(|| {
+                        references
+                            .iter()
+                            .find(|reference| reference.kind == ReferenceKind::Fallthrough)
+                    })
+                    .flatten()
+            })
+            .map(|reference| reference.to)
     }
 
     fn exec_arm64(&mut self, instruction: &Instruction, text: &str) -> Result<()> {
@@ -555,6 +645,8 @@ struct SsaEvaluator<'a> {
     values: HashMap<u32, i64>,
     memory: HashMap<u64, i64>,
     symbols: HashMap<String, i64>,
+    reg_state: HashMap<String, i64>,
+    id_to_reg: HashMap<u32, String>,
     return_value: Option<i64>,
     steps: usize,
     max_steps: usize,
@@ -562,10 +654,18 @@ struct SsaEvaluator<'a> {
 
 impl<'a> SsaEvaluator<'a> {
     fn new(func: &'a SsaFunction, symbols: HashMap<String, i64>, max_steps: usize) -> Self {
+        let mut id_to_reg = HashMap::new();
+        for defs in &func.defs {
+            for (reg, id) in defs.iter_pairs() {
+                id_to_reg.insert(id.0, reg.to_string());
+            }
+        }
         Self {
             func,
             values: HashMap::new(),
             memory: HashMap::new(),
+            reg_state: symbols.clone(),
+            id_to_reg,
             symbols,
             return_value: None,
             steps: 0,
@@ -582,9 +682,10 @@ impl<'a> SsaEvaluator<'a> {
                 .with_context(|| format!("ssa value {} is not defined", id.0)),
             Operand::Constant(value) => Ok(*value),
             Operand::Symbol(name) => self
-                .symbols
+                .reg_state
                 .get(name)
                 .copied()
+                .or_else(|| self.symbols.get(name).copied())
                 .with_context(|| format!("unbound ssa symbol {name}")),
             Operand::Deref { .. } => {
                 bail!("memory dereference is outside the v1 verification subset")
@@ -603,73 +704,153 @@ impl<'a> SsaEvaluator<'a> {
     }
 
     fn run(&mut self) -> Result<i64> {
-        for instruction in &self.func.values {
-            self.steps += 1;
-            if self.steps > self.max_steps {
-                bail!("ssa step limit {} exceeded", self.max_steps);
+        let value_map = self
+            .func
+            .values
+            .iter()
+            .map(|instruction| (instruction.id.0, instruction))
+            .collect::<HashMap<_, _>>();
+        let mut current = self.func.cfg.entry;
+        let mut previous: Option<BlockId> = None;
+        loop {
+            let block = self
+                .func
+                .cfg
+                .blocks
+                .get(current.0 as usize)
+                .with_context(|| format!("missing ssa block {}", current.0))?
+                .clone();
+            for phi_id in &block.phis {
+                self.steps += 1;
+                if self.steps > self.max_steps {
+                    bail!("ssa step limit {} exceeded", self.max_steps);
+                }
+                let instruction = value_map
+                    .get(&phi_id.0)
+                    .with_context(|| format!("missing ssa phi {}", phi_id.0))?;
+                let SsaOp::Phi { incoming } = &instruction.op else {
+                    bail!("block phi id does not reference a Phi op");
+                };
+                let selected = previous
+                    .and_then(|pred| {
+                        incoming
+                            .iter()
+                            .find(|(block_id, _)| *block_id == pred)
+                            .map(|(_, value)| *value)
+                    })
+                    .or_else(|| incoming.first().map(|(_, value)| *value))
+                    .with_context(|| format!("phi {} has no incoming value", phi_id.0))?;
+                let value = self.eval_operand(&Operand::Value(selected))?;
+                self.values.insert(phi_id.0, value);
+                if let Some(reg) = self.id_to_reg.get(&phi_id.0) {
+                    self.reg_state.insert(reg.clone(), value);
+                }
             }
-            let values = match &instruction.op {
-                SsaOp::Copy { src } => Some(self.eval_operand(src)?),
-                SsaOp::BinOp { kind, lhs, rhs } => {
-                    let left = self.eval_operand(lhs)?;
-                    let right = self.eval_operand(rhs)?;
-                    Some(eval_binop(*kind, left, right)?)
+            let mut next_block = None;
+            for instruction in self
+                .func
+                .values
+                .iter()
+                .filter(|instruction| instruction.block == block.id)
+            {
+                self.steps += 1;
+                if self.steps > self.max_steps {
+                    bail!("ssa step limit {} exceeded", self.max_steps);
                 }
-                SsaOp::UnaryOp { kind, src } => {
-                    let value = self.eval_operand(src)?;
-                    Some(match kind {
-                        UnaryOpKind::Neg => value.wrapping_neg(),
-                        UnaryOpKind::Not => !value,
-                        UnaryOpKind::Bswap => value.swap_bytes(),
-                    })
+                let values = match &instruction.op {
+                    SsaOp::Copy { src } => Some(self.eval_operand(src)?),
+                    SsaOp::BinOp { kind, lhs, rhs } => {
+                        let left = self.eval_operand(lhs)?;
+                        let right = self.eval_operand(rhs)?;
+                        Some(eval_binop(*kind, left, right)?)
+                    }
+                    SsaOp::UnaryOp { kind, src } => {
+                        let value = self.eval_operand(src)?;
+                        Some(match kind {
+                            UnaryOpKind::Neg => value.wrapping_neg(),
+                            UnaryOpKind::Not => !value,
+                            UnaryOpKind::Bswap => value.swap_bytes(),
+                        })
+                    }
+                    SsaOp::Select {
+                        cond,
+                        true_val,
+                        false_val,
+                    } => {
+                        let condition = self.eval_operand(cond)?;
+                        Some(if condition != 0 {
+                            self.eval_operand(true_val)?
+                        } else {
+                            self.eval_operand(false_val)?
+                        })
+                    }
+                    SsaOp::Load { addr } => {
+                        let address = self.eval_address(addr)?;
+                        Some(self.memory.get(&address).copied().unwrap_or(0))
+                    }
+                    SsaOp::Store { addr, value } => {
+                        let address = self.eval_address(addr)?;
+                        let stored = self.eval_operand(value)?;
+                        self.memory.insert(address, stored);
+                        None
+                    }
+                    SsaOp::Jump { target } => {
+                        next_block = Some(*target);
+                        break;
+                    }
+                    SsaOp::Branch {
+                        cond,
+                        true_block,
+                        false_block,
+                    } => {
+                        let condition = self.eval_operand(cond)?;
+                        next_block = Some(if condition != 0 {
+                            *true_block
+                        } else {
+                            *false_block
+                        });
+                        break;
+                    }
+                    SsaOp::Phi { .. } => None,
+                    SsaOp::Return { value } => {
+                        self.return_value = match value {
+                            Some(value) => Some(self.eval_operand(value)?),
+                            None => None,
+                        };
+                        return self
+                            .return_value
+                            .context("ssa evaluation produced no return value");
+                    }
+                    SsaOp::Call { .. } | SsaOp::Unknown => {
+                        bail!(
+                            "ssa op at {:#x} is outside the v1 verification subset: {:?}",
+                            instruction.source_addr,
+                            instruction.op
+                        );
+                    }
+                };
+                if let Some(value) = values {
+                    self.values.insert(instruction.id.0, value);
+                    if let Some(reg) = self.id_to_reg.get(&instruction.id.0) {
+                        self.reg_state.insert(reg.clone(), value);
+                    }
                 }
-                SsaOp::Select {
-                    cond,
-                    true_val,
-                    false_val,
-                } => {
-                    let condition = self.eval_operand(cond)?;
-                    Some(if condition != 0 {
-                        self.eval_operand(true_val)?
-                    } else {
-                        self.eval_operand(false_val)?
-                    })
-                }
-                SsaOp::Load { addr } => {
-                    let address = self.eval_address(addr)?;
-                    Some(self.memory.get(&address).copied().unwrap_or(0))
-                }
-                SsaOp::Store { addr, value } => {
-                    let address = self.eval_address(addr)?;
-                    let stored = self.eval_operand(value)?;
-                    self.memory.insert(address, stored);
-                    None
-                }
-                SsaOp::Return { value } => {
-                    self.return_value = match value {
-                        Some(value) => Some(self.eval_operand(value)?),
-                        None => None,
-                    };
-                    None
-                }
-                SsaOp::Call { .. }
-                | SsaOp::Branch { .. }
-                | SsaOp::Jump { .. }
-                | SsaOp::Phi { .. }
-                | SsaOp::Unknown => {
-                    bail!(
-                        "ssa op at {:#x} is outside the v1 verification subset: {:?}",
-                        instruction.source_addr,
-                        instruction.op
-                    );
-                }
+            }
+            let next = match next_block {
+                Some(next) => next,
+                None => self
+                    .func
+                    .cfg
+                    .blocks
+                    .iter()
+                    .filter(|candidate| candidate.start_addr > block.start_addr)
+                    .min_by_key(|candidate| candidate.start_addr)
+                    .map(|candidate| candidate.id)
+                    .context("ssa block has no fallthrough and no branch target")?,
             };
-            if let Some(value) = values {
-                self.values.insert(instruction.id.0, value);
-            }
+            previous = Some(current);
+            current = next;
         }
-        self.return_value
-            .context("ssa evaluation produced no return value")
     }
 }
 
@@ -720,7 +901,7 @@ pub fn verify_function(
         tested_vectors: 0,
         mismatches: Vec::new(),
         unsupported_reasons: Vec::new(),
-        supported_subset: "single basic block; integer register arithmetic and bitwise ops; ARM64 stack-relative ldr/str; no calls, branches, or phis".to_string(),
+        supported_subset: "integer register arithmetic and bitwise ops; ARM64 stack-relative ldr/str; ARM64 b/cbz/cbnz/b.cond branches and phi merges; no calls or indirect control flow".to_string(),
         provenance: VerificationProvenance {
             source: "differential_ir_verification".to_string(),
             basis: "independent raw instruction interpreter versus ReVX lifted SSA interpreter".to_string(),
@@ -733,14 +914,12 @@ pub fn verify_function(
             .push("architecture is not identified as arm64 or x86_64".to_string());
         return result;
     }
-    if function.blocks.len() != 1 {
-        result.unsupported_reasons.push(format!(
-            "v1 verifier requires exactly one basic block, found {}",
-            function.blocks.len()
-        ));
-        return result;
-    }
-    if function.blocks[0].instructions.is_empty() {
+    if function.blocks.is_empty()
+        || function
+            .blocks
+            .iter()
+            .all(|block| block.instructions.is_empty())
+    {
         result
             .unsupported_reasons
             .push("function has no decoded instructions".to_string());
@@ -770,8 +949,10 @@ pub fn verify_function(
             args.resize(function.arguments.len(), 0);
             args
         };
-        let raw = RawMachine::new(architecture, &function.arguments, &args)
-            .and_then(|mut machine| machine.run(&function.blocks, ret_register, max_steps));
+        let raw =
+            RawMachine::new(architecture, &function.arguments, &args).and_then(|mut machine| {
+                machine.run(&function.blocks, references, ret_register, max_steps)
+            });
         let symbols = build_ssa_symbols(architecture, &function.arguments, &args);
         let ssa_out = SsaEvaluator::new(&ssa, symbols, max_steps).run();
         match (raw, ssa_out) {
@@ -963,23 +1144,182 @@ mod tests {
         assert!(result.mismatches[0].reason.contains("expected=6"));
     }
 
-    #[test]
-    fn marks_control_flow_unsupported() {
-        let mut func = function(
-            "branchy",
-            &["add x0, x0, x1", "ret"],
-            vec![variable("a", "x0"), variable("b", "x1")],
-        );
-        let second = func.blocks[0].clone();
-        func.blocks.push(second);
-        let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
-        assert_eq!(result.status, "unsupported");
-        assert!(
-            result
-                .unsupported_reasons
+    fn block(address: u64, instructions: &[&str]) -> BasicBlock {
+        BasicBlock {
+            address,
+            size: instructions.len() as u64 * 4,
+            instructions: instructions
                 .iter()
-                .any(|reason| reason.contains("one basic block"))
-        );
+                .enumerate()
+                .map(|(index, text)| Instruction {
+                    address: address + index as u64 * 4,
+                    bytes: Arc::from("00000000"),
+                    text: Arc::from(*text),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn verifies_arm64_if_else_with_join_phi() {
+        let func = Function {
+            name: "arm_if_else".to_string(),
+            address: 0x1000,
+            size: 0x20,
+            blocks: vec![
+                block(0x1000, &["cmp x0, x1", "b.gt 0x1010"]),
+                block(0x1008, &["add x0, x2, #1", "b 0x1018"]),
+                block(0x1010, &["sub x0, x2, #1", "b 0x1018"]),
+                block(0x1018, &["add x0, x0, x1", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![
+                variable("a", "x0"),
+                variable("b", "x1"),
+                variable("c", "x2"),
+            ],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1004,
+                to: 0x1010,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1004,
+                to: 0x1008,
+                kind: ReferenceKind::BranchFalse,
+            },
+            Reference {
+                from: 0x100c,
+                to: 0x1018,
+                kind: ReferenceKind::Jump,
+            },
+            Reference {
+                from: 0x1014,
+                to: 0x1018,
+                kind: ReferenceKind::Jump,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![5, 3, 10],
+                expected: Some(12),
+            },
+            TestVector {
+                args: vec![3, 5, 10],
+                expected: Some(16),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_cbz_branch() {
+        let func = Function {
+            name: "arm_cbz".to_string(),
+            address: 0x1000,
+            size: 0x18,
+            blocks: vec![
+                block(0x1000, &["cbz x0, 0x1010", "nop"]),
+                block(0x1008, &["add x0, x1, #1", "ret"]),
+                block(0x1010, &["add x0, x1, #2", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![variable("a", "x0"), variable("b", "x1")],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1000,
+                to: 0x1010,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1000,
+                to: 0x1008,
+                kind: ReferenceKind::BranchFalse,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![0, 10],
+                expected: Some(12),
+            },
+            TestVector {
+                args: vec![7, 10],
+                expected: Some(11),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_join_ret_without_local_x0_definition() {
+        let func = Function {
+            name: "arm_join_ret".to_string(),
+            address: 0x1000,
+            size: 0x1c,
+            blocks: vec![
+                block(0x1000, &["cmp x0, x1", "b.gt 0x1010"]),
+                block(0x1008, &["add x0, x2, #1", "b 0x1018"]),
+                block(0x1010, &["sub x0, x2, #3", "b 0x1018"]),
+                block(0x1018, &["ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![
+                variable("a", "x0"),
+                variable("b", "x1"),
+                variable("c", "x2"),
+            ],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1004,
+                to: 0x1010,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1004,
+                to: 0x1008,
+                kind: ReferenceKind::BranchFalse,
+            },
+            Reference {
+                from: 0x100c,
+                to: 0x1018,
+                kind: ReferenceKind::Jump,
+            },
+            Reference {
+                from: 0x1014,
+                to: 0x1018,
+                kind: ReferenceKind::Jump,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![5, 3, 10],
+                expected: Some(7),
+            },
+            TestVector {
+                args: vec![3, 5, 10],
+                expected: Some(11),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
     }
 
     fn four_args() -> Vec<Variable> {

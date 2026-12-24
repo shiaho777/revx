@@ -67,7 +67,7 @@ Benchmarks: `scripts/bench.sh` runs the criterion suite (`cargo bench -p revx-an
 
 Agent toolchain benchmark: `scripts/revx-bench.sh` runs the hermetic `revx-bench` suite and writes `target/revx-bench/<stamp>/report.json`. It covers MCP discovery, async tasks, provenance gating, interprocedural analysis, patch diff, investigation state, and differential verification, reporting `solve_rate`, stage score, tool calls, estimated tokens, peak response size, false-claim rate, and untrusted-boundary coverage. It is a deterministic backend baseline, not a claim about frontier LLM task success.
 
-Decompiler fuzzing: `scripts/revx-fuzz.sh` runs the deterministic differential fuzzer against single-block ARM64 and x86_64 integer functions. It generates pseudo-random instruction streams, including ARM64 `cmp` plus `csel`/`csinc`/`csinv`/`csneg`/`cinc`/`cneg` with signed condition codes and ARM64 stack-relative `ldr`/`str` accesses, executes them through both the raw instruction interpreter and the lifted SSA interpreter, and reports verified, mismatch, and unsupported counts with minimized reproducer instruction lists. The runner accepts `ITERATIONS` and `SEED` environment variables and exits nonzero when a mismatch is found. Current coverage is the same single-block subset as `verify_function`; branches, phis, and multi-block control flow are the next expansion targets. Unsigned/overflow ARM64 condition codes such as `hi`, `ls`, `cs`, `cc`, `mi`, and `vs` are currently reported unsupported rather than silently miscompiled.
+Decompiler fuzzing: `scripts/revx-fuzz.sh` runs the deterministic differential fuzzer against ARM64 multi-block and x86_64 single-block integer functions. It generates pseudo-random instruction streams, including ARM64 `cmp` plus `csel`/`csinc`/`csinv`/`csneg`/`cinc`/`cneg` with signed condition codes, stack-relative `ldr`/`str` accesses, and if/else diamond CFGs with `b.cond` plus join `phi`, executes them through both the raw instruction interpreter and the lifted SSA interpreter, and reports verified, mismatch, and unsupported counts with reproducer block lists and references. The runner accepts `ITERATIONS` and `SEED` environment variables and exits nonzero when a mismatch is found. Current coverage excludes calls, indirect control flow, and loops with nontrivial induction; unsigned/overflow ARM64 condition codes such as `hi`, `ls`, `cs`, `cc`, `mi`, and `vs` are currently reported unsupported rather than silently miscompiled.
 
 ## Commands
 
@@ -191,14 +191,14 @@ They must print one JSON object to stdout. Configure them with `REVX_GHIDRA_ADAP
 
 Semantic verification MCP tool:
 
-- `verify_function` - differentially executes a single-block integer function through two independent paths: a raw instruction interpreter and ReVX's lifted SSA interpreter
-- supported subset for v1: single basic block, integer register arithmetic/bitwise operations, ARM64 stack-relative `ldr`/`str` memory loads/stores, no calls, branches, or phis
+- `verify_function` - differentially executes an integer function through two independent paths: a raw instruction interpreter and ReVX's lifted SSA interpreter
+- supported subset for v1: ARM64 multi-block CFG with `b`/`cbz`/`cbnz`/`b.cond`, stack-relative `ldr`/`str`, signed condition codes, and join phis; x86_64 single-block integer/stack subset; no calls or indirect control flow
 - default vectors cover zero, one, small positive pairs, negative values, and a full-range boundary; callers can supply `vectors: [{args, expected}]` to add an oracle
 - status is `verified`, `mismatch`, or `unsupported`
 - verified and mismatch runs are persisted as evidence with provenance source `differential_ir_verification`; mismatches use kind `verification_contradiction`
 - `claim_validate` treats a dynamic verification origin as sufficient support and a verification contradiction as `contradicted`
 
-The verifier proves raw-instruction versus lifted-SSA consistency for the supported subset. It does not yet claim compiled pseudocode equivalence, general heap/pointer memory semantics, or multi-block control flow.
+The verifier proves raw-instruction versus lifted-SSA consistency for the supported subset. It does not yet claim compiled pseudocode equivalence, loops with nontrivial induction, or general heap/pointer memory semantics.
 
 ## MCP
 

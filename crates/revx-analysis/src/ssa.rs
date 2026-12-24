@@ -5523,7 +5523,11 @@ fn lift_arm64_instruction(
 
         // ret — return
         "ret" => {
-            let ret_val = func.lookup("x0", block).map(Operand::Value);
+            let ret_val = Some(
+                func.lookup("x0", block)
+                    .map(Operand::Value)
+                    .unwrap_or_else(|| Operand::Symbol("x0".to_string())),
+            );
             let id = func.new_value_id();
             let inst = SsaInstruction {
                 id,
