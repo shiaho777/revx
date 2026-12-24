@@ -1257,7 +1257,7 @@ fn split_x64_operands(rest: &str) -> Vec<String> {
     }
     if operands.len() == 1
         && operands[0].contains(char::is_whitespace)
-        && !operands[0].starts_with('[')
+        && !operands[0].contains('[')
     {
         operands
             .remove(0)
@@ -2469,6 +2469,31 @@ mod tests {
                 expected: Some(0),
             },
         ];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_idiv_with_qword_pointer_operand() {
+        let func = function(
+            "x64_idiv_mem",
+            &[
+                "push rbp",
+                "mov rbp, rsp",
+                "mov [rbp - 8], rdi",
+                "mov [rbp - 16], rsi",
+                "mov rax, [rbp - 8]",
+                "cqo",
+                "idiv qword ptr [rbp - 16]",
+                "pop rbp",
+                "ret",
+            ],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![17, 5],
+            expected: Some(3),
+        }];
         let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }

@@ -4924,7 +4924,10 @@ fn lift_x64_instruction(
             );
         }
         "idiv" => {
-            let src_raw = text.split_whitespace().nth(1).unwrap_or("");
+            let src_raw = text
+                .split_once(' ')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
             let divisor = x64_operand(src_raw, func, block, addr);
             let dividend = lookup_or_symbol(func, "rax", block);
             let quotient = func.push_inst(
