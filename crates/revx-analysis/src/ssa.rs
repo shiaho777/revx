@@ -6852,11 +6852,21 @@ fn lookup_or_symbol(func: &SsaFunction, reg_name: &str, block: BlockId) -> Opera
         {
             return Operand::Value(val);
         }
+        if matches!(s, "sp" | "fp" | "x29" | "rsp" | "rbp")
+            && let Some(val) = reaching_def(func, s, block)
+        {
+            return Operand::Value(val);
+        }
         return Operand::Symbol(s.to_string());
     }
     let reg = normalize_reg(raw);
     if reg.as_str() != raw
         && let Some(val) = func.lookup_norm(&reg, block)
+    {
+        return Operand::Value(val);
+    }
+    if matches!(reg.as_str(), "sp" | "fp" | "x29" | "rsp" | "rbp")
+        && let Some(val) = reaching_def(func, &reg, block)
     {
         return Operand::Value(val);
     }
@@ -18064,7 +18074,7 @@ mod string_call_tests {
         assert!(!text.contains("& var"), "{text}");
         assert!(!text.contains("&var"), "{text}");
         assert!(text.contains("== 1") || text.contains("== 0x1"), "{text}");
-        assert!(text.contains("var_sp_p0x1c = 0xa"), "{text}");
+        assert!(text.contains("var_sp_m0x4 = 0xa"), "{text}");
         assert!(text.contains("var_sp_m0xc = x0"), "{text}");
     }
 

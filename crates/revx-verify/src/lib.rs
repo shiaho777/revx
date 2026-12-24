@@ -92,6 +92,8 @@ impl RawMachine {
         match arch {
             Architecture::Arm64 => {
                 regs.insert("sp".to_string(), STACK_BASE as i64);
+                regs.insert("fp".to_string(), 0);
+                regs.insert("lr".to_string(), 0);
                 regs.insert("xzr".to_string(), 0);
                 regs.insert("wzr".to_string(), 0);
             }
@@ -353,6 +355,41 @@ impl RawMachine {
             } else {
                 let value = self.load_memory(address);
                 self.set(reg, value);
+            }
+            return Ok(());
+        }
+        if first == "stp" || first == "ldp" {
+            let rest = text[first.len()..].trim();
+            let mut fields = rest.splitn(3, ',');
+            let first_reg = fields
+                .next()
+                .context("arm64 stp/ldp missing first register")?
+                .trim();
+            let second_reg = fields
+                .next()
+                .context("arm64 stp/ldp missing second register")?
+                .trim();
+            let mem = fields
+                .next()
+                .context("arm64 stp/ldp missing memory operand")?
+                .trim();
+            let (Some(base), offset, writeback) = parse_arm64_pair_mem(mem) else {
+                bail!("invalid arm64 stp/ldp memory operand: {mem}");
+            };
+            let base_value = self.get(&base)?;
+            let address0 = (base_value as u64).wrapping_add(offset as u64);
+            let address1 = address0.wrapping_add(8);
+            if first == "stp" {
+                self.store_memory(address0, self.get(first_reg)?);
+                self.store_memory(address1, self.get(second_reg)?);
+            } else {
+                let value0 = self.load_memory(address0);
+                let value1 = self.load_memory(address1);
+                self.set(first_reg, value0);
+                self.set(second_reg, value1);
+            }
+            if writeback {
+                self.set(&base, base_value.wrapping_add(offset));
             }
             return Ok(());
         }
@@ -950,6 +987,26 @@ fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
     Ok((base, offset))
 }
 
+fn parse_arm64_pair_mem(mem: &str) -> (Option<String>, i64, bool) {
+    let trimmed = mem.trim();
+    let pre = trimmed.contains("]!");
+    let post = trimmed.contains("],");
+    let writeback = pre || post;
+    let inner = trimmed
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut parts = inner.split(',').map(str::trim);
+    let base = parts
+        .next()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let offset = parts.next().and_then(parse_immediate).unwrap_or(0);
+    (base, offset, writeback)
+}
+
 fn split_x64_operands(rest: &str) -> Vec<String> {
     let mut operands = Vec::new();
     let mut current = String::new();
@@ -1445,6 +1502,12 @@ fn build_ssa_symbols(
     match architecture {
         Architecture::Arm64 => {
             symbols.insert("sp".to_string(), STACK_BASE as i64);
+            symbols.insert("fp".to_string(), 0);
+            symbols.insert("x29".to_string(), 0);
+            symbols.insert("lr".to_string(), 0);
+            symbols.insert("x30".to_string(), 0);
+            symbols.insert("xzr".to_string(), 0);
+            symbols.insert("wzr".to_string(), 0);
         }
         Architecture::X86_64 => {
             symbols.insert("rsp".to_string(), STACK_BASE as i64);
@@ -1575,6 +1638,26 @@ mod tests {
                 expected: Some(3),
             },
         ];
+        let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_stp_ldp_pair_memory() {
+        let func = function(
+            "arm_stp_ldp",
+            &[
+                "stp x0, x1, [sp, #-16]!",
+                "ldp x2, x3, [sp], #16",
+                "add x0, x2, x3",
+                "ret",
+            ],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![11, 31],
+            expected: Some(42),
+        }];
         let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
