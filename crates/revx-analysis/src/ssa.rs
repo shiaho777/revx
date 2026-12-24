@@ -5218,23 +5218,23 @@ fn lift_arm64_instruction(
             lift_arm64_binop(text, BinOpKind::Add, block, func, addr);
         }
         "adds" => {
-            lift_arm64_binop(text, BinOpKind::Add, block, func, addr);
             if extract_dest_reg_ref(text).is_some() {
                 lift_arm64_flags_binop(text, BinOpKind::Add, block, func, addr);
             } else {
                 lift_arm64_flags_op(text, BinOpKind::Add, block, func, addr);
             }
+            lift_arm64_binop(text, BinOpKind::Add, block, func, addr);
         }
         "sub" => {
             lift_arm64_binop(text, BinOpKind::Sub, block, func, addr);
         }
         "subs" => {
-            lift_arm64_binop(text, BinOpKind::Sub, block, func, addr);
             if extract_dest_reg_ref(text).is_some() {
                 lift_arm64_flags_binop(text, BinOpKind::Sub, block, func, addr);
             } else {
                 lift_arm64_flags_op(text, BinOpKind::Sub, block, func, addr);
             }
+            lift_arm64_binop(text, BinOpKind::Sub, block, func, addr);
         }
         "neg" | "negs" => {
             if let Some(dst) = extract_dest_reg_ref(text) {
@@ -5297,12 +5297,12 @@ fn lift_arm64_instruction(
             lift_arm64_binop(text, BinOpKind::And, block, func, addr);
         }
         "ands" => {
-            lift_arm64_binop(text, BinOpKind::And, block, func, addr);
             if extract_dest_reg_ref(text).is_some() {
                 lift_arm64_flags_binop(text, BinOpKind::And, block, func, addr);
             } else {
                 lift_arm64_flags_op(text, BinOpKind::And, block, func, addr);
             }
+            lift_arm64_binop(text, BinOpKind::And, block, func, addr);
         }
         "tst" => {
             lift_arm64_flags_op(text, BinOpKind::And, block, func, addr);

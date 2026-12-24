@@ -1318,6 +1318,54 @@ mod tests {
     }
 
     #[test]
+    fn verifies_arm64_subs_then_beq_branch() {
+        let func = Function {
+            name: "arm_subs_beq".to_string(),
+            address: 0x1000,
+            size: 0x1c,
+            blocks: vec![
+                block(0x1000, &["mov x8, x0", "subs x8, x8, #1", "b.eq 0x1014"]),
+                block(0x100c, &["mov x0, #23", "ret"]),
+                block(0x1014, &["mov x0, #11", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![variable("a", "x0")],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1008,
+                to: 0x1014,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1008,
+                to: 0x100c,
+                kind: ReferenceKind::BranchFalse,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![1],
+                expected: Some(11),
+            },
+            TestVector {
+                args: vec![2],
+                expected: Some(23),
+            },
+            TestVector {
+                args: vec![0],
+                expected: Some(23),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
     fn verifies_arm64_join_ret_without_local_x0_definition() {
         let func = Function {
             name: "arm_join_ret".to_string(),
