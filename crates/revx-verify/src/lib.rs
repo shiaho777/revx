@@ -762,8 +762,8 @@ impl RawMachine {
                 self.set_flags_sub(0, old);
                 self.write_x64_operand(dst, value)?;
             }
-            "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "sar" | "shr" | "cmp"
-            | "test" => {
+            "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "sar" | "shr" | "rol"
+            | "ror" | "cmp" | "test" => {
                 if args.len() < 2 {
                     bail!(
                         "x64 {} at {:#x} requires 2 operands",
@@ -803,6 +803,8 @@ impl RawMachine {
                     "shl" => ((lhs as u64) << (rhs as u32 & 63)) as i64,
                     "sar" => lhs >> (rhs as u32 & 63),
                     "shr" => ((lhs as u64) >> (rhs as u32 & 63)) as i64,
+                    "rol" => ((lhs as u64).rotate_left(rhs as u32 & 63)) as i64,
+                    "ror" => ((lhs as u64).rotate_right(rhs as u32 & 63)) as i64,
                     _ => unreachable!(),
                 };
                 match opcode {
@@ -812,6 +814,20 @@ impl RawMachine {
                     _ => {}
                 }
                 self.write_x64_operand(dst, value)?;
+            }
+            "cqo" => {
+                let value = self.get("rax")?;
+                self.set("rdx", if value < 0 { -1 } else { 0 });
+            }
+            "idiv" => {
+                let divisor_operand = args.first().context("idiv missing divisor")?;
+                let divisor = self.read_x64_operand(divisor_operand)?;
+                if divisor == 0 {
+                    bail!("division by zero in verification input");
+                }
+                let dividend = self.get("rax")?;
+                self.set("rax", dividend.wrapping_div(divisor));
+                self.set("rdx", dividend.wrapping_rem(divisor));
             }
             "lea" => {
                 let dst = args.first().context("lea missing dst")?;
@@ -2318,6 +2334,39 @@ mod tests {
             },
         ];
         let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_rotate_and_signed_division() {
+        let rotate = function(
+            "x64_rol",
+            &["mov rax, rdi", "mov rcx, rsi", "rol rax, cl", "ret"],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![0x0123_4567_89ab_cdef, 4],
+            expected: Some(0x1234_5678_9abc_def0),
+        }];
+        let result = verify_function(Architecture::X86_64, &rotate, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+
+        let divide = function(
+            "x64_idiv",
+            &["mov rax, rdi", "cqo", "idiv rsi", "ret"],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![17, 5],
+                expected: Some(3),
+            },
+            TestVector {
+                args: vec![-17, 5],
+                expected: Some(-3),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &divide, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 

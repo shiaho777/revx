@@ -4835,6 +4835,133 @@ fn lift_x64_instruction(
         "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "shr" | "sar" => {
             lift_x64_binop(text, x64_binop_kind(opcode), block, func, addr);
         }
+        "rol" | "ror" => {
+            if let Some(dst_raw) = extract_x64_dest(text) {
+                let src_raw = extract_x64_src(text).unwrap_or_default();
+                let dst = x64_canonical_register(&dst_raw);
+                let value = lookup_or_symbol(func, &dst, block);
+                let amount = x64_operand(&src_raw, func, block, addr);
+                let masked = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: BinOpKind::And,
+                        lhs: amount,
+                        rhs: Operand::Constant(63),
+                    },
+                    addr,
+                );
+                let complement = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: BinOpKind::Sub,
+                        lhs: Operand::Constant(64),
+                        rhs: Operand::Value(masked),
+                    },
+                    addr,
+                );
+                let inverse = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: BinOpKind::And,
+                        lhs: Operand::Value(complement),
+                        rhs: Operand::Constant(63),
+                    },
+                    addr,
+                );
+                let (first_kind, second_kind) = if opcode == "rol" {
+                    (BinOpKind::Shl, BinOpKind::Shr)
+                } else {
+                    (BinOpKind::Shr, BinOpKind::Shl)
+                };
+                let first = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: first_kind,
+                        lhs: value.clone(),
+                        rhs: Operand::Value(masked),
+                    },
+                    addr,
+                );
+                let second = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: second_kind,
+                        lhs: value,
+                        rhs: Operand::Value(inverse),
+                    },
+                    addr,
+                );
+                let rotated = func.push_inst(
+                    block,
+                    SsaOp::BinOp {
+                        kind: BinOpKind::Or,
+                        lhs: Operand::Value(first),
+                        rhs: Operand::Value(second),
+                    },
+                    addr,
+                );
+                func.define(
+                    &dst,
+                    block,
+                    SsaOp::Copy {
+                        src: Operand::Value(rotated),
+                    },
+                    addr,
+                );
+            }
+        }
+        "cqo" => {
+            let old = lookup_or_symbol(func, "rax", block);
+            func.define(
+                "rdx",
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Sar,
+                    lhs: old,
+                    rhs: Operand::Constant(63),
+                },
+                addr,
+            );
+        }
+        "idiv" => {
+            let src_raw = text.split_whitespace().nth(1).unwrap_or("");
+            let divisor = x64_operand(src_raw, func, block, addr);
+            let dividend = lookup_or_symbol(func, "rax", block);
+            let quotient = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Div,
+                    lhs: dividend.clone(),
+                    rhs: divisor.clone(),
+                },
+                addr,
+            );
+            let remainder = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Mod,
+                    lhs: dividend,
+                    rhs: divisor,
+                },
+                addr,
+            );
+            func.define(
+                "rax",
+                block,
+                SsaOp::Copy {
+                    src: Operand::Value(quotient),
+                },
+                addr,
+            );
+            func.define(
+                "rdx",
+                block,
+                SsaOp::Copy {
+                    src: Operand::Value(remainder),
+                },
+                addr,
+            );
+        }
         op if op.starts_with("cmov") => {
             if let Some(dst_raw) = extract_x64_dest(text) {
                 let src_raw = extract_x64_src(text).unwrap_or_default();
