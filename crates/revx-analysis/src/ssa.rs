@@ -3635,6 +3635,11 @@ pub fn copy_propagation(func: &mut SsaFunction) {
     let mut aliases: HashMap<SsaValueId, Operand> = HashMap::new();
     for inst in &func.values {
         if let SsaOp::Copy { src } = &inst.op {
+            if let Operand::Symbol(name) = src
+                && looks_like_reg_name(name)
+            {
+                continue;
+            }
             let resolved = match src {
                 Operand::Value(id) => aliases.get(id).cloned().unwrap_or_else(|| src.clone()),
                 other => other.clone(),

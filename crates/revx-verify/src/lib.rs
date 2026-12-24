@@ -512,7 +512,7 @@ impl RawMachine {
                 };
                 self.set(dst, value);
             }
-            "madd" => {
+            "madd" | "msub" => {
                 if args.len() < 4 {
                     bail!(
                         "arm64 {} at {:#x} requires 4 operands",
@@ -525,7 +525,11 @@ impl RawMachine {
                 let right = self.get(&args[2])?;
                 let addend = self.get(&args[3])?;
                 let product = left.wrapping_mul(right);
-                let value = addend.wrapping_add(product);
+                let value = if opcode == "madd" {
+                    addend.wrapping_add(product)
+                } else {
+                    addend.wrapping_sub(product)
+                };
                 self.set(dst, value);
             }
             "movk" => {
@@ -1888,6 +1892,70 @@ mod tests {
             expected: Some(0xf012_3456_789a_bcdeu64 as i64),
         }];
         let result = verify_function(Architecture::Arm64, &register, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_gcd_self_loop_with_msub() {
+        let func = Function {
+            name: "arm_gcd_loop".to_string(),
+            address: 0x3b8,
+            size: 0x20,
+            blocks: vec![
+                block(0x3b8, &["cbz x1, 0x3d4"]),
+                block(
+                    0x3bc,
+                    &[
+                        "mov x8, x1",
+                        "sdiv x9, x0, x1",
+                        "msub x1, x9, x1, x0",
+                        "mov x0, x8",
+                        "cbnz x1, 0x3bc",
+                    ],
+                ),
+                block(0x3d0, &["mov x0, x8"]),
+                block(0x3d4, &["ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![variable("a", "x0"), variable("b", "x1")],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x3b8,
+                to: 0x3d4,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x3b8,
+                to: 0x3bc,
+                kind: ReferenceKind::BranchFalse,
+            },
+            Reference {
+                from: 0x3cc,
+                to: 0x3bc,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x3cc,
+                to: 0x3d0,
+                kind: ReferenceKind::BranchFalse,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![1071, 462],
+                expected: Some(21),
+            },
+            TestVector {
+                args: vec![0, 5],
+                expected: Some(5),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 512);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
