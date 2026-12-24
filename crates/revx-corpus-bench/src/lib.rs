@@ -4,7 +4,7 @@ use revx_daemon::CapabilityService;
 use revx_verify::{VerificationMismatch, verify_function};
 use revx_workspace::Workspace;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -78,6 +78,8 @@ pub struct CorpusCaseReport {
     #[serde(default)]
     pub mismatch_details: Vec<MismatchDetail>,
     pub unsupported_reasons: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub external: Option<ExternalReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +88,24 @@ pub struct MismatchDetail {
     pub address: u64,
     pub blocks: Vec<Vec<String>>,
     pub mismatches: Vec<VerificationMismatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExternalReport {
+    pub tool: String,
+    pub available: bool,
+    pub external_functions: usize,
+    pub revx_functions: usize,
+    pub matched_functions: usize,
+    pub missing_external_functions: Vec<String>,
+    pub extra_revx_functions: Vec<String>,
+    pub external_instructions: usize,
+    pub revx_instructions: usize,
+    pub overlapping_instructions: usize,
+    pub mnemonic_matches: usize,
+    pub mnemonic_match_rate: f64,
+    pub missing_revx_instructions: usize,
+    pub extra_revx_instructions: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -103,6 +123,14 @@ pub struct CorpusSummary {
     pub verified_rate: f64,
     pub mismatch_rate: f64,
     pub unsupported_rate: f64,
+    pub external_cases: usize,
+    pub external_functions: usize,
+    pub external_matched_functions: usize,
+    pub external_overlapping_instructions: usize,
+    pub external_mnemonic_matches: usize,
+    pub external_missing_revx_instructions: usize,
+    pub external_extra_revx_instructions: usize,
+    pub external_mnemonic_match_rate: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +215,185 @@ fn compile_case(
     }
 }
 
+fn parse_nm_functions(output: &str) -> BTreeMap<String, u64> {
+    let mut functions = BTreeMap::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(address) = parts.next() else {
+            continue;
+        };
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !matches!(kind, "T" | "t") || name.contains("__mh_execute_header") {
+            continue;
+        }
+        if let Ok(address) = u64::from_str_radix(address, 16) {
+            functions.insert(name.to_string(), address);
+        }
+    }
+    functions
+}
+
+fn normalize_mnemonic(mnemonic: &str) -> String {
+    let lower = mnemonic.to_ascii_lowercase();
+    let known = [
+        "mov", "add", "sub", "cmp", "test", "lea", "xor", "and", "or", "imul", "shl", "shr", "sar",
+        "push", "pop", "ret", "call", "jmp", "nop", "leave", "xchg",
+    ];
+    if let Some(stripped) = lower
+        .strip_suffix('q')
+        .or_else(|| lower.strip_suffix('l'))
+        .or_else(|| lower.strip_suffix('w'))
+        .or_else(|| lower.strip_suffix('b'))
+        && known.contains(&stripped)
+    {
+        return stripped.to_string();
+    }
+    lower
+}
+
+fn parse_otool_functions(output: &str) -> HashMap<String, Vec<(u64, String)>> {
+    let mut functions: HashMap<String, Vec<(u64, String)>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('(') {
+            continue;
+        }
+        if trimmed.ends_with(':') && !trimmed.contains(' ') {
+            let name = trimmed.trim_end_matches(':').to_string();
+            functions.entry(name.clone()).or_default();
+            current = Some(name);
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(address) = parts.next() else {
+            continue;
+        };
+        let Some(mnemonic) = parts.next() else {
+            continue;
+        };
+        if !address
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let Ok(address) = u64::from_str_radix(address, 16) else {
+            continue;
+        };
+        if let Some(name) = &current {
+            functions
+                .entry(name.clone())
+                .or_default()
+                .push((address, normalize_mnemonic(mnemonic)));
+        }
+    }
+    functions
+}
+
+fn external_compare(binary_path: &Path, functions: &[revx_core::Function]) -> ExternalReport {
+    let mut report = ExternalReport {
+        tool: "nm+otool".to_string(),
+        ..ExternalReport::default()
+    };
+    if !Path::new("/usr/bin/nm").exists() || !Path::new("/usr/bin/otool").exists() {
+        return report;
+    }
+    let Ok(nm_output) = Command::new("/usr/bin/nm").arg(binary_path).output() else {
+        return report;
+    };
+    let Ok(otool_output) = Command::new("/usr/bin/otool")
+        .arg("-tv")
+        .arg(binary_path)
+        .output()
+    else {
+        return report;
+    };
+    if !nm_output.status.success() || !otool_output.status.success() {
+        return report;
+    }
+    report.available = true;
+    let external_functions = parse_nm_functions(&String::from_utf8_lossy(&nm_output.stdout));
+    let external_instructions =
+        parse_otool_functions(&String::from_utf8_lossy(&otool_output.stdout));
+    let mut revx_instructions: HashMap<String, Vec<(u64, String)>> = HashMap::new();
+    for function in functions {
+        let mut instructions = Vec::new();
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                let mnemonic = instruction
+                    .text
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                instructions.push((instruction.address, normalize_mnemonic(mnemonic)));
+            }
+        }
+        revx_instructions.insert(function.name.clone(), instructions);
+    }
+    report.external_functions = external_functions.len();
+    report.revx_functions = functions.len();
+    let revx_names = functions
+        .iter()
+        .map(|function| function.name.clone())
+        .collect::<BTreeSet<_>>();
+    for name in external_functions.keys() {
+        if revx_names.contains(name) {
+            report.matched_functions += 1;
+        } else if report.missing_external_functions.len() < 20 {
+            report.missing_external_functions.push(name.clone());
+        }
+    }
+    for name in &revx_names {
+        if !external_functions.contains_key(name) && report.extra_revx_functions.len() < 20 {
+            report.extra_revx_functions.push(name.clone());
+        }
+    }
+    for name in external_functions.keys() {
+        let Some(revx) = revx_instructions.get(name) else {
+            continue;
+        };
+        let Some(external) = external_instructions.get(name) else {
+            continue;
+        };
+        let external_set = external
+            .iter()
+            .map(|(address, _)| *address)
+            .collect::<BTreeSet<_>>();
+        let revx_set = revx
+            .iter()
+            .map(|(address, _)| *address)
+            .collect::<BTreeSet<_>>();
+        let external_mnemonic = external
+            .iter()
+            .map(|(address, mnemonic)| (*address, mnemonic.as_str()))
+            .collect::<HashMap<_, _>>();
+        report.external_instructions += external.len();
+        report.revx_instructions += revx.len();
+        for (address, mnemonic) in revx {
+            if external_set.contains(address) {
+                report.overlapping_instructions += 1;
+                if external_mnemonic.get(address).copied() == Some(mnemonic.as_str()) {
+                    report.mnemonic_matches += 1;
+                }
+            }
+        }
+        report.missing_revx_instructions += external_set.difference(&revx_set).count();
+        report.extra_revx_instructions += revx_set.difference(&external_set).count();
+    }
+    report.mnemonic_match_rate = if report.overlapping_instructions == 0 {
+        0.0
+    } else {
+        report.mnemonic_matches as f64 / report.overlapping_instructions as f64
+    };
+    report
+}
+
 fn analyze_binary(
     binary_path: &Path,
     source_name: &str,
@@ -213,6 +420,7 @@ fn analyze_binary(
     let workspace = Workspace::open(workspace_dir.path()).context("open corpus workspace")?;
     let functions = workspace.list_functions().context("list functions")?;
     let references = workspace.list_references().context("list references")?;
+    let external = external_compare(binary_path, &functions);
     let arch_enum = summary.architecture;
     let limit = config.max_functions.unwrap_or(usize::MAX);
     let mut verified = 0usize;
@@ -302,6 +510,7 @@ fn analyze_binary(
         mismatch_functions,
         mismatch_details,
         unsupported_reasons,
+        external: Some(external),
     })
 }
 
@@ -335,6 +544,7 @@ fn failed_case(
         mismatch_functions: Vec::new(),
         mismatch_details: Vec::new(),
         unsupported_reasons: BTreeMap::new(),
+        external: None,
     }
 }
 
@@ -430,6 +640,41 @@ fn summarize(cases: &[CorpusCaseReport]) -> CorpusSummary {
     let verified: usize = cases.iter().map(|case| case.verified).sum();
     let mismatch: usize = cases.iter().map(|case| case.mismatch).sum();
     let unsupported: usize = cases.iter().map(|case| case.unsupported).sum();
+    let external_reports = cases
+        .iter()
+        .filter_map(|case| case.external.as_ref())
+        .filter(|external| external.available)
+        .collect::<Vec<_>>();
+    let external_cases = external_reports.len();
+    let external_functions = external_reports
+        .iter()
+        .map(|external| external.external_functions)
+        .sum();
+    let external_matched_functions = external_reports
+        .iter()
+        .map(|external| external.matched_functions)
+        .sum();
+    let external_overlapping_instructions = external_reports
+        .iter()
+        .map(|external| external.overlapping_instructions)
+        .sum();
+    let external_mnemonic_matches = external_reports
+        .iter()
+        .map(|external| external.mnemonic_matches)
+        .sum();
+    let external_missing_revx_instructions = external_reports
+        .iter()
+        .map(|external| external.missing_revx_instructions)
+        .sum();
+    let external_extra_revx_instructions = external_reports
+        .iter()
+        .map(|external| external.extra_revx_instructions)
+        .sum();
+    let external_mnemonic_match_rate = if external_overlapping_instructions == 0 {
+        0.0
+    } else {
+        external_mnemonic_matches as f64 / external_overlapping_instructions as f64
+    };
     let denominator = analyzed_functions.max(1) as f64;
     CorpusSummary {
         cases_total,
@@ -445,6 +690,14 @@ fn summarize(cases: &[CorpusCaseReport]) -> CorpusSummary {
         verified_rate: verified as f64 / denominator,
         mismatch_rate: mismatch as f64 / denominator,
         unsupported_rate: unsupported as f64 / denominator,
+        external_cases,
+        external_functions,
+        external_matched_functions,
+        external_overlapping_instructions,
+        external_mnemonic_matches,
+        external_missing_revx_instructions,
+        external_extra_revx_instructions,
+        external_mnemonic_match_rate,
     }
 }
 
@@ -485,15 +738,26 @@ pub fn markdown_summary(report: &CorpusReport) -> String {
         "- analysis time: {} ms; verify time: {} ms",
         report.summary.total_analysis_ms, report.summary.total_verify_ms
     ));
+    lines.push(format!(
+        "- external nm/otool: {} cases, functions matched {}/{}, instruction overlap {}, mnemonic match {:.2}%, missing revx instructions {}, extra revx instructions {}",
+        report.summary.external_cases,
+        report.summary.external_matched_functions,
+        report.summary.external_functions,
+        report.summary.external_overlapping_instructions,
+        report.summary.external_mnemonic_match_rate * 100.0,
+        report.summary.external_missing_revx_instructions,
+        report.summary.external_extra_revx_instructions
+    ));
     lines.push(String::new());
     lines.push(
-        "| case | compiled | functions | analyzed | verified | mismatch | unsupported | analysis ms | verify ms |"
+        "| case | compiled | functions | analyzed | verified | mismatch | unsupported | ext funcs | matched | overlap | mnemonic% | analysis ms | verify ms |"
             .to_string(),
     );
-    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|".to_string());
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_string());
     for case in &report.cases {
+        let external = case.external.as_ref();
         lines.push(format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {} | {} |",
             case.id,
             case.compiled,
             case.function_count,
@@ -501,6 +765,14 @@ pub fn markdown_summary(report: &CorpusReport) -> String {
             case.verified,
             case.mismatch,
             case.unsupported,
+            external.map(|item| item.external_functions).unwrap_or(0),
+            external.map(|item| item.matched_functions).unwrap_or(0),
+            external
+                .map(|item| item.overlapping_instructions)
+                .unwrap_or(0),
+            external
+                .map(|item| item.mnemonic_match_rate * 100.0)
+                .unwrap_or(0.0),
             case.analysis_ms,
             case.verify_ms
         ));
