@@ -92,6 +92,8 @@ impl RawMachine {
         match arch {
             Architecture::Arm64 => {
                 regs.insert("sp".to_string(), STACK_BASE as i64);
+                regs.insert("xzr".to_string(), 0);
+                regs.insert("wzr".to_string(), 0);
             }
             Architecture::X86_64 => {
                 regs.insert("rsp".to_string(), STACK_BASE as i64);
@@ -110,16 +112,27 @@ impl RawMachine {
     }
 
     fn get(&self, register: &str) -> Result<i64> {
-        let register = normalize_raw_register(register);
-        self.regs
-            .get(&register)
+        let canonical = normalize_raw_register(register);
+        let value = self
+            .regs
+            .get(&canonical)
             .copied()
-            .with_context(|| format!("uninitialized register {register}"))
+            .with_context(|| format!("uninitialized register {canonical}"))?;
+        if is_w_register(register) {
+            Ok(value as u32 as i64)
+        } else {
+            Ok(value)
+        }
     }
 
     fn set(&mut self, register: &str, value: i64) {
-        let register = normalize_raw_register(register);
-        self.regs.insert(register, value);
+        let canonical = normalize_raw_register(register);
+        let value = if is_w_register(register) {
+            value as u32 as i64
+        } else {
+            value
+        };
+        self.regs.insert(canonical, value);
     }
 
     fn load_memory(&self, address: u64) -> i64 {
@@ -561,11 +574,29 @@ fn normalize_raw_register(register: &str) -> String {
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    match register {
+    let lower = register.to_ascii_lowercase();
+    if let Some(number) = lower.strip_prefix('w')
+        && !number.is_empty()
+        && number.chars().all(|character| character.is_ascii_digit())
+    {
+        return format!("x{number}");
+    }
+    match lower.as_str() {
         "x29" => "fp".to_string(),
         "x30" => "lr".to_string(),
-        _ => register.to_ascii_lowercase(),
+        _ => lower,
     }
+}
+
+fn is_w_register(register: &str) -> bool {
+    let lower = register
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    lower.strip_prefix('w').is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit())
+    })
 }
 
 fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
@@ -1086,6 +1117,29 @@ mod tests {
         let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
         assert_eq!(result.status, "verified", "{result:?}");
         assert!(result.tested_vectors >= 4);
+    }
+
+    #[test]
+    fn verifies_arm64_w_register_writes_zero_extend_into_x0() {
+        let positive = function("arm_w_positive", &["mov w0, #0x3", "ret"], Vec::new());
+        let vectors = vec![TestVector {
+            args: Vec::new(),
+            expected: Some(3),
+        }];
+        let result = verify_function(Architecture::Arm64, &positive, &[], &vectors, 64);
+        assert_eq!(result.status, "verified", "{result:?}");
+
+        let negative = function(
+            "arm_w_negative",
+            &["mov w0, #0xffffffff", "ret"],
+            Vec::new(),
+        );
+        let vectors = vec![TestVector {
+            args: Vec::new(),
+            expected: Some(0xffff_ffff),
+        }];
+        let result = verify_function(Architecture::Arm64, &negative, &[], &vectors, 64);
+        assert_eq!(result.status, "verified", "{result:?}");
     }
 
     #[test]

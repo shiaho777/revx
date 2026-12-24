@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use revx_core::{AnalysisProfile, AnalysisRunRequest, CapabilityRequest, CapabilityResponse};
 use revx_daemon::CapabilityService;
-use revx_verify::verify_function;
+use revx_verify::{VerificationMismatch, verify_function};
 use revx_workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,7 +75,17 @@ pub struct CorpusCaseReport {
     pub unsupported_rate: f64,
     pub verified_functions: Vec<String>,
     pub mismatch_functions: Vec<String>,
+    #[serde(default)]
+    pub mismatch_details: Vec<MismatchDetail>,
     pub unsupported_reasons: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MismatchDetail {
+    pub function: String,
+    pub address: u64,
+    pub blocks: Vec<Vec<String>>,
+    pub mismatches: Vec<VerificationMismatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -210,6 +220,7 @@ fn analyze_binary(
     let mut unsupported = 0usize;
     let mut verified_functions = Vec::new();
     let mut mismatch_functions = Vec::new();
+    let mut mismatch_details = Vec::new();
     let mut unsupported_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut verify_ms = 0u128;
     let mut analyzed_functions = 0usize;
@@ -237,6 +248,24 @@ fn analyze_binary(
                         "{}@{:#x}: {reason}",
                         function.name, function.address
                     ));
+                }
+                if mismatch_details.len() < 12 {
+                    mismatch_details.push(MismatchDetail {
+                        function: function.name.clone(),
+                        address: function.address,
+                        blocks: function
+                            .blocks
+                            .iter()
+                            .map(|block| {
+                                block
+                                    .instructions
+                                    .iter()
+                                    .map(|instruction| instruction.text.to_string())
+                                    .collect()
+                            })
+                            .collect(),
+                        mismatches: result.mismatches.clone(),
+                    });
                 }
             }
             _ => {
@@ -271,6 +300,7 @@ fn analyze_binary(
         unsupported_rate: unsupported as f64 / denominator,
         verified_functions,
         mismatch_functions,
+        mismatch_details,
         unsupported_reasons,
     })
 }
@@ -303,6 +333,7 @@ fn failed_case(
         unsupported_rate: 0.0,
         verified_functions: Vec::new(),
         mismatch_functions: Vec::new(),
+        mismatch_details: Vec::new(),
         unsupported_reasons: BTreeMap::new(),
     }
 }
