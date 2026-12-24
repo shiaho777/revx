@@ -768,6 +768,32 @@ impl RawMachine {
                     self.write_x64_operand(&args[0], value)?;
                 }
             }
+            op if op.starts_with("set") && op.len() > 3 => {
+                let dst = args.first().context("setcc missing destination")?;
+                let condition = match &op[3..] {
+                    "e" | "z" => Some("eq"),
+                    "ne" | "nz" => Some("ne"),
+                    "l" | "nge" => Some("lt"),
+                    "le" | "ng" => Some("le"),
+                    "g" | "nle" => Some("gt"),
+                    "ge" | "nl" => Some("ge"),
+                    "b" | "nae" | "c" => Some("lo"),
+                    "be" | "na" => Some("ls"),
+                    "a" | "nbe" => Some("hi"),
+                    "ae" | "nb" | "nc" => Some("hs"),
+                    "s" => Some("mi"),
+                    "ns" => Some("pl"),
+                    "o" => Some("vs"),
+                    "no" => Some("vc"),
+                    _ => None,
+                };
+                let value = if condition.is_some_and(|condition| self.eval_cond(condition)) {
+                    1
+                } else {
+                    0
+                };
+                self.write_x64_operand(dst, value)?;
+            }
             "neg" => {
                 let dst = args.first().context("neg missing dst")?;
                 let old = self.read_x64_operand(dst)?;
@@ -2419,6 +2445,31 @@ mod tests {
             },
         ];
         let result = verify_function(Architecture::X86_64, &divide, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_setcc_condition_byte() {
+        let func = function(
+            "x64_setg",
+            &["xor eax, eax", "cmp rdi, rsi", "setg al", "ret"],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![5, 3],
+                expected: Some(1),
+            },
+            TestVector {
+                args: vec![3, 5],
+                expected: Some(0),
+            },
+            TestVector {
+                args: vec![5, 5],
+                expected: Some(0),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 

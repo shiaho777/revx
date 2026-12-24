@@ -4991,6 +4991,32 @@ fn lift_x64_instruction(
                 func.define(&dst, block, SsaOp::Copy { src: value }, addr);
             }
         }
+        op if op.starts_with("set") && op.len() > 3 => {
+            if let Some(dst_raw) = extract_x64_dest(text) {
+                let dst_width = x64_destination_width(&dst_raw);
+                let dst = x64_canonical_register(&dst_raw);
+                let jcc = format!("j{}", &op[3..]);
+                let cond = materialize_x64_condition(func, block, &jcc, addr);
+                let selected = func.push_inst(
+                    block,
+                    SsaOp::Select {
+                        cond,
+                        true_val: Operand::Constant(1),
+                        false_val: Operand::Constant(0),
+                    },
+                    addr,
+                );
+                let value = x64_apply_write_width(
+                    func,
+                    block,
+                    &dst,
+                    dst_width,
+                    Operand::Value(selected),
+                    addr,
+                );
+                func.define(&dst, block, SsaOp::Copy { src: value }, addr);
+            }
+        }
         "neg" => {
             if let Some(dst) = extract_x64_dest(text) {
                 let dst_width = x64_destination_width(&dst);

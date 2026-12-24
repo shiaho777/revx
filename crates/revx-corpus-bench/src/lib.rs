@@ -480,13 +480,12 @@ fn analyze_binary(
             .cloned()
             .unwrap_or_default();
         let uses_oracle = !expected_vectors.is_empty();
-        let result = verify_function(
-            arch_enum,
-            function,
-            &references,
-            &expected_vectors,
-            config.max_steps,
-        );
+        let vectors = if uses_oracle {
+            expected_vectors.clone()
+        } else {
+            Vec::new()
+        };
+        let result = verify_function(arch_enum, function, &references, &vectors, config.max_steps);
         verify_ms += started.elapsed().as_millis();
         match result.status.as_str() {
             "verified" => {
