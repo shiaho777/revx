@@ -5553,9 +5553,13 @@ fn parse_x64_imm(token: &str) -> Option<i64> {
     if let Some(hex) = token.strip_suffix('h').or_else(|| token.strip_suffix('H')) {
         let negative = hex.starts_with('-');
         let digits = hex.strip_prefix('-').unwrap_or(hex);
-        return i64::from_str_radix(digits, 16)
-            .ok()
-            .map(|value| if negative { -value } else { value });
+        return u64::from_str_radix(digits, 16).ok().map(|value| {
+            if negative {
+                (value as i64).wrapping_neg()
+            } else {
+                value as i64
+            }
+        });
     }
     if let Some(hex) = token.strip_prefix("0x") {
         return i64::from_str_radix(hex, 16).ok();

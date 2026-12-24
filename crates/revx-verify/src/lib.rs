@@ -1324,9 +1324,13 @@ fn parse_x64_immediate(value: &str) -> Option<i64> {
     {
         let negative = hex.starts_with('-');
         let digits = hex.strip_prefix('-').unwrap_or(hex);
-        return i64::from_str_radix(digits, 16)
-            .ok()
-            .map(|value| if negative { -value } else { value });
+        return u64::from_str_radix(digits, 16).ok().map(|value| {
+            if negative {
+                (value as i64).wrapping_neg()
+            } else {
+                value as i64
+            }
+        });
     }
     parse_immediate(cleaned)
 }
@@ -2495,6 +2499,21 @@ mod tests {
             expected: Some(3),
         }];
         let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_unsigned_hex_immediate() {
+        let func = function(
+            "x64_hex_imm",
+            &["mov rax, 0ffffffffffffffffh", "ret"],
+            Vec::new(),
+        );
+        let vectors = vec![TestVector {
+            args: Vec::new(),
+            expected: Some(-1),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 64);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
