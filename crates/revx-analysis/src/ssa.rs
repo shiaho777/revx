@@ -4675,7 +4675,7 @@ fn lift_x64_instruction(
                 let src = extract_x64_src(text).unwrap_or_default();
                 let operand = if let Some(imm) = parse_x64_imm(&src) {
                     Operand::Constant(imm)
-                } else if src.starts_with('[') {
+                } else if src.contains('[') {
                     Operand::Deref {
                         base: Box::new(lookup_or_symbol(func, &x64_mem_base(&src), block)),
                         offset: x64_mem_offset(&src),
@@ -4684,27 +4684,67 @@ fn lift_x64_instruction(
                     lookup_or_symbol(func, &src, block)
                 };
                 if opcode == "lea" {
-                    if src.starts_with('[') {
-                        let base = lookup_or_symbol(func, &x64_mem_base(&src), block);
-                        let off = x64_mem_offset(&src);
-                        if off != 0 {
-                            func.define(
-                                &dst,
+                    if src.contains('[') {
+                        let (base_name, index_name, scale, off) = parse_x64_lea_terms(&src);
+                        let mut value = match base_name {
+                            Some(base_name) => lookup_or_symbol(func, &base_name, block),
+                            None => Operand::Constant(0),
+                        };
+                        if let Some(index_name) = index_name {
+                            let mut index = lookup_or_symbol(func, &index_name, block);
+                            if scale != 1 {
+                                let scaled = func.push_inst(
+                                    block,
+                                    SsaOp::BinOp {
+                                        kind: BinOpKind::Mul,
+                                        lhs: index,
+                                        rhs: Operand::Constant(scale),
+                                    },
+                                    addr,
+                                );
+                                index = Operand::Value(scaled);
+                            }
+                            let sum = func.push_inst(
                                 block,
                                 SsaOp::BinOp {
                                     kind: BinOpKind::Add,
-                                    lhs: base,
+                                    lhs: value,
+                                    rhs: index,
+                                },
+                                addr,
+                            );
+                            value = Operand::Value(sum);
+                        }
+                        if off != 0 {
+                            let sum = func.push_inst(
+                                block,
+                                SsaOp::BinOp {
+                                    kind: BinOpKind::Add,
+                                    lhs: value,
                                     rhs: Operand::Constant(off),
                                 },
                                 addr,
                             );
-                        } else {
-                            func.define(&dst, block, SsaOp::Copy { src: base }, addr);
+                            value = Operand::Value(sum);
                         }
+                        func.define(&dst, block, SsaOp::Copy { src: value }, addr);
                     } else {
                         func.define(&dst, block, SsaOp::Copy { src: operand }, addr);
                     }
-                } else if src.starts_with('[') {
+                } else if dst.contains('[') {
+                    let dst_addr = Operand::Deref {
+                        base: Box::new(lookup_or_symbol(func, &x64_mem_base(&dst), block)),
+                        offset: x64_mem_offset(&dst),
+                    };
+                    func.push_inst(
+                        block,
+                        SsaOp::Store {
+                            addr: dst_addr,
+                            value: operand,
+                        },
+                        addr,
+                    );
+                } else if src.contains('[') {
                     func.define(&dst, block, SsaOp::Load { addr: operand }, addr);
                 } else {
                     func.define(&dst, block, SsaOp::Copy { src: operand }, addr);
@@ -4896,10 +4936,7 @@ fn lift_x64_instruction(
                 .find(|r| r.from == addr && r.kind == revx_core::ReferenceKind::BranchFalse)
                 .and_then(|r| block_addr_to_id.get(&r.to).copied());
             if let (Some(t), Some(f)) = (true_target, false_target) {
-                let cond = func
-                    .lookup("__cmp", block)
-                    .map(Operand::Value)
-                    .unwrap_or(Operand::Symbol("cond".to_string()));
+                let cond = materialize_x64_condition(func, block, op, addr);
                 let id = func.new_value_id();
                 let inst = SsaInstruction {
                     id,
@@ -4916,7 +4953,32 @@ fn lift_x64_instruction(
                 func.values.push(inst);
             }
         }
-        "nop" | "endbr64" | "int3" | "ud2" | "hlt" | "leave" => {}
+        "nop" | "endbr64" | "int3" | "ud2" | "hlt" => {}
+        "leave" => {
+            let frame = lookup_or_symbol(func, "rbp", block);
+            let stack = func.define("rsp", block, SsaOp::Copy { src: frame }, addr);
+            func.define(
+                "rbp",
+                block,
+                SsaOp::Load {
+                    addr: Operand::Deref {
+                        base: Box::new(Operand::Value(stack)),
+                        offset: 0,
+                    },
+                },
+                addr,
+            );
+            let new_stack = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Add,
+                    lhs: Operand::Value(stack),
+                    rhs: Operand::Constant(8),
+                },
+                addr,
+            );
+            block_defs_mut(&mut func.defs, block).insert("rsp".to_string(), new_stack);
+        }
         _ => {
             let id = func.new_value_id();
             let inst = SsaInstruction {
@@ -4929,6 +4991,63 @@ fn lift_x64_instruction(
 
             func.values.push(inst);
         }
+    }
+}
+
+fn materialize_x64_condition(
+    func: &mut SsaFunction,
+    block: BlockId,
+    opcode: &str,
+    addr: u64,
+) -> Operand {
+    let Some(kind) = x64_cond_kind(opcode) else {
+        return Operand::Symbol("cond".to_string());
+    };
+    let Some(cmp_id) = func.lookup("__cmp", block) else {
+        return Operand::Symbol("cond".to_string());
+    };
+    let Some(cmp_inst) = func.values.get(cmp_id.0 as usize) else {
+        return Operand::Value(cmp_id);
+    };
+    let SsaOp::BinOp {
+        kind: cmp_kind,
+        lhs,
+        rhs,
+    } = &cmp_inst.op
+    else {
+        return Operand::Value(cmp_id);
+    };
+    let (cond_lhs, cond_rhs) = if *cmp_kind == BinOpKind::And {
+        let eq_zero = matches!(kind, BinOpKind::Eq | BinOpKind::Le);
+        (
+            Operand::Value(cmp_id),
+            Operand::Constant(if eq_zero { 0 } else { 1 }),
+        )
+    } else {
+        (lhs.clone(), rhs.clone())
+    };
+    let cond_id = func.define(
+        "__cond",
+        block,
+        SsaOp::BinOp {
+            kind,
+            lhs: cond_lhs,
+            rhs: cond_rhs,
+        },
+        addr,
+    );
+    Operand::Value(cond_id)
+}
+
+fn x64_cond_kind(opcode: &str) -> Option<BinOpKind> {
+    match opcode {
+        "je" | "jz" => Some(BinOpKind::Eq),
+        "jne" | "jnz" => Some(BinOpKind::Ne),
+        "jl" | "jnge" => Some(BinOpKind::Lt),
+        "jle" | "jng" => Some(BinOpKind::Le),
+        "jg" | "jnle" => Some(BinOpKind::Gt),
+        "jge" | "jnl" => Some(BinOpKind::Ge),
+        _ => None,
     }
 }
 
@@ -4948,40 +5067,98 @@ fn x64_binop_kind(opcode: &str) -> BinOpKind {
 }
 
 fn lift_x64_binop(text: &str, kind: BinOpKind, block: BlockId, func: &mut SsaFunction, addr: u64) {
-    let Some(dst) = extract_x64_dest(text) else {
+    let rest = text.split_once(' ').map(|(_, rest)| rest).unwrap_or("");
+    let mut parts = rest.split(',').map(str::trim);
+    let Some(dst) = parts.next().filter(|part| !part.is_empty()) else {
         return;
     };
-    let src = extract_x64_src(text).unwrap_or_default();
-    let lhs = lookup_or_symbol(func, &dst, block);
-    let rhs = if let Some(imm) = parse_x64_imm(&src) {
-        Operand::Constant(imm)
-    } else if src.starts_with('[') {
-        Operand::Deref {
-            base: Box::new(lookup_or_symbol(func, &x64_mem_base(&src), block)),
-            offset: x64_mem_offset(&src),
-        }
-    } else {
-        lookup_or_symbol(func, &src, block)
+    let Some(src1) = parts.next() else {
+        return;
     };
-    if dst.starts_with('[') {
-        let id = func.new_value_id();
-        let inst = SsaInstruction {
-            id,
-            op: SsaOp::Store {
-                addr: Operand::Deref {
-                    base: Box::new(lookup_or_symbol(func, &x64_mem_base(&dst), block)),
-                    offset: x64_mem_offset(&dst),
+    if kind == BinOpKind::Mul
+        && let Some(src2) = parts.next()
+    {
+        let lhs = x64_operand(src1, func, block);
+        let rhs = x64_operand(src2, func, block);
+        if dst.contains('[') {
+            let product = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Mul,
+                    lhs,
+                    rhs,
                 },
+                addr,
+            );
+            func.push_inst(
+                block,
+                SsaOp::Store {
+                    addr: x64_address(dst, func, block),
+                    value: Operand::Value(product),
+                },
+                addr,
+            );
+        } else {
+            func.define(
+                dst,
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Mul,
+                    lhs,
+                    rhs,
+                },
+                addr,
+            );
+        }
+        return;
+    }
+    let rhs = x64_operand(src1, func, block);
+    if dst.contains('[') {
+        func.push_inst(
+            block,
+            SsaOp::Store {
+                addr: x64_address(dst, func, block),
                 value: rhs,
             },
-            source_addr: addr,
-            block,
-        };
-        func.cfg.block_mut(block).insts.push(inst.id);
-
-        func.values.push(inst);
+            addr,
+        );
     } else {
-        func.define(&dst, block, SsaOp::BinOp { kind, lhs, rhs }, addr);
+        let lhs = lookup_or_symbol(func, dst, block);
+        let flag_lhs = lhs.clone();
+        let flag_rhs = rhs.clone();
+        func.define(dst, block, SsaOp::BinOp { kind, lhs, rhs }, addr);
+        if matches!(
+            kind,
+            BinOpKind::Add | BinOpKind::Sub | BinOpKind::And | BinOpKind::Or | BinOpKind::Xor
+        ) {
+            func.define(
+                "__cmp",
+                block,
+                SsaOp::BinOp {
+                    kind,
+                    lhs: flag_lhs,
+                    rhs: flag_rhs,
+                },
+                addr,
+            );
+        }
+    }
+}
+
+fn x64_address(token: &str, func: &SsaFunction, block: BlockId) -> Operand {
+    Operand::Deref {
+        base: Box::new(lookup_or_symbol(func, &x64_mem_base(token), block)),
+        offset: x64_mem_offset(token),
+    }
+}
+
+fn x64_operand(token: &str, func: &SsaFunction, block: BlockId) -> Operand {
+    if let Some(imm) = parse_x64_imm(token) {
+        Operand::Constant(imm)
+    } else if token.contains('[') {
+        x64_address(token, func, block)
+    } else {
+        lookup_or_symbol(func, token, block)
     }
 }
 
@@ -5011,6 +5188,13 @@ fn extract_x64_src(text: &str) -> Option<String> {
 
 fn parse_x64_imm(token: &str) -> Option<i64> {
     let token = token.trim().trim_end_matches(',');
+    if let Some(hex) = token.strip_suffix('h').or_else(|| token.strip_suffix('H')) {
+        let negative = hex.starts_with('-');
+        let digits = hex.strip_prefix('-').unwrap_or(hex);
+        return i64::from_str_radix(digits, 16)
+            .ok()
+            .map(|value| if negative { -value } else { value });
+    }
     if let Some(hex) = token.strip_prefix("0x") {
         return i64::from_str_radix(hex, 16).ok();
     }
@@ -5020,9 +5204,18 @@ fn parse_x64_imm(token: &str) -> Option<i64> {
     token.parse().ok()
 }
 
+fn x64_mem_inner(mem: &str) -> &str {
+    let trimmed = mem.trim();
+    let start = trimmed.find('[').unwrap_or(0);
+    let end = trimmed
+        .rfind(']')
+        .map(|index| index + 1)
+        .unwrap_or(trimmed.len());
+    trimmed[start..end].trim()
+}
+
 fn x64_mem_base(mem: &str) -> String {
-    let inner = mem
-        .trim()
+    let inner = x64_mem_inner(mem)
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim();
@@ -5031,8 +5224,7 @@ fn x64_mem_base(mem: &str) -> String {
 }
 
 fn x64_mem_offset(mem: &str) -> i64 {
-    let inner = mem
-        .trim()
+    let inner = x64_mem_inner(mem)
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim();
@@ -5045,6 +5237,50 @@ fn x64_mem_offset(mem: &str) -> i64 {
         return -parse_x64_imm(inner[idx + 1..].trim()).unwrap_or(0);
     }
     0
+}
+
+fn parse_x64_lea_terms(src: &str) -> (Option<String>, Option<String>, i64, i64) {
+    let inner = src
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .replace(' ', "");
+    let mut terms = Vec::new();
+    let mut start = 0usize;
+    for (index, character) in inner.char_indices() {
+        if index > 0 && (character == '+' || character == '-') {
+            terms.push(inner[start..index].to_string());
+            start = index;
+        }
+    }
+    if start < inner.len() {
+        terms.push(inner[start..].to_string());
+    }
+    let mut base: Option<String> = None;
+    let mut index_name: Option<String> = None;
+    let mut scale = 1i64;
+    let mut offset = 0i64;
+    for term in terms {
+        let (sign, term) = if let Some(rest) = term.strip_prefix('-') {
+            (-1i64, rest.to_string())
+        } else if let Some(rest) = term.strip_prefix('+') {
+            (1i64, rest.to_string())
+        } else {
+            (1i64, term)
+        };
+        if let Some((register, scale_text)) = term.split_once('*') {
+            index_name = Some(register.to_string());
+            scale = scale_text.parse::<i64>().unwrap_or(1).saturating_mul(sign);
+        } else if let Some(value) = parse_x64_imm(&term) {
+            offset = offset.wrapping_add(sign.wrapping_mul(value));
+        } else if base.is_none() {
+            base = Some(term);
+        } else if index_name.is_none() {
+            index_name = Some(term);
+            scale = sign;
+        }
+    }
+    (base, index_name, scale, offset)
 }
 
 /// Normalize register name (strip width suffix, lowercase).

@@ -97,6 +97,7 @@ impl RawMachine {
             }
             Architecture::X86_64 => {
                 regs.insert("rsp".to_string(), STACK_BASE as i64);
+                regs.insert("rbp".to_string(), 0);
             }
             _ => {}
         }
@@ -228,6 +229,17 @@ impl RawMachine {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     if let Some(target) = self.arm64_branch_target(text, refs)? {
+                        current = block_by_address.get(&target).with_context(|| {
+                            format!("branch target {target:#x} is not a basic block")
+                        })?;
+                        continue 'blocks;
+                    }
+                } else if self.arch == Architecture::X86_64 {
+                    let refs = refs_by_from
+                        .get(&instruction.address)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if let Some(target) = self.x64_branch_target(text, refs) {
                         current = block_by_address.get(&target).with_context(|| {
                             format!("branch target {target:#x} is not a basic block")
                         })?;
@@ -464,24 +476,48 @@ impl RawMachine {
         Ok(())
     }
 
+    fn x64_branch_target(&self, text: &str, references: &[&Reference]) -> Option<u64> {
+        let opcode = text.split_whitespace().next().unwrap_or("");
+        if opcode == "jmp" {
+            return references
+                .iter()
+                .find(|reference| {
+                    matches!(reference.kind, ReferenceKind::Jump | ReferenceKind::Branch)
+                })
+                .map(|reference| reference.to);
+        }
+        let condition = match opcode {
+            "je" | "jz" => Some("eq"),
+            "jne" | "jnz" => Some("ne"),
+            "jl" | "jnge" => Some("lt"),
+            "jle" | "jng" => Some("le"),
+            "jg" | "jnle" => Some("gt"),
+            "jge" | "jnl" => Some("ge"),
+            "jb" | "jnae" | "jc" => Some("lo"),
+            "jbe" | "jna" => Some("ls"),
+            "ja" | "jnbe" => Some("hi"),
+            "jae" | "jnb" | "jnc" => Some("hs"),
+            _ => None,
+        }?;
+        let taken = self.eval_cond(condition);
+        self.select_branch_target(references, taken)
+    }
+
     fn exec_x64(&mut self, instruction: &Instruction, text: &str) -> Result<()> {
-        let parts = split_operands(text);
-        let Some(opcode) = parts.first() else {
-            return Ok(());
-        };
-        let args = &parts[1..];
-        match opcode.as_str() {
+        let trimmed = text.trim();
+        let (opcode, rest) = trimmed
+            .split_once(|character: char| character.is_whitespace())
+            .unwrap_or((trimmed, ""));
+        let args = split_x64_operands(rest);
+        match opcode {
             "mov" | "movabs" => {
                 let dst = args.first().context("mov missing dst")?;
                 let src = args.get(1).context("mov missing src")?;
-                let value = if let Some(imm) = parse_immediate(src) {
-                    imm
-                } else {
-                    self.get(src)?
-                };
-                self.set(dst, value);
+                let value = self.read_x64_operand(src)?;
+                self.write_x64_operand(dst, value)?;
             }
-            "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "sar" | "shr" => {
+            "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "sar" | "shr" | "cmp"
+            | "test" => {
                 if args.len() < 2 {
                     bail!(
                         "x64 {} at {:#x} requires 2 operands",
@@ -490,17 +526,28 @@ impl RawMachine {
                     );
                 }
                 let dst = &args[0];
-                let lhs = if opcode == "xor" && args[0] == args[1] {
-                    0
+                let (lhs, rhs) = if opcode == "imul" && args.len() >= 3 {
+                    (
+                        self.read_x64_operand(&args[1])?,
+                        self.read_x64_operand(&args[2])?,
+                    )
                 } else {
-                    self.get(dst)?
+                    let lhs = if opcode == "xor" && args[0] == args[1] {
+                        0
+                    } else {
+                        self.read_x64_operand(dst)?
+                    };
+                    (lhs, self.read_x64_operand(&args[1])?)
                 };
-                let rhs = if let Some(imm) = parse_immediate(&args[1]) {
-                    imm
-                } else {
-                    self.get(&args[1])?
-                };
-                let value = match opcode.as_str() {
+                if opcode == "cmp" {
+                    self.set_flags_sub(lhs, rhs);
+                    return Ok(());
+                }
+                if opcode == "test" {
+                    self.set_flags_logic(lhs & rhs);
+                    return Ok(());
+                }
+                let value = match opcode {
                     "add" => lhs.wrapping_add(rhs),
                     "sub" => lhs.wrapping_sub(rhs),
                     "imul" => lhs.wrapping_mul(rhs),
@@ -512,19 +559,77 @@ impl RawMachine {
                     "shr" => ((lhs as u64) >> (rhs as u32 & 63)) as i64,
                     _ => unreachable!(),
                 };
-                self.set(dst, value);
+                match opcode {
+                    "add" => self.set_flags_add(lhs, rhs),
+                    "sub" => self.set_flags_sub(lhs, rhs),
+                    "and" | "or" | "xor" => self.set_flags_logic(value),
+                    _ => {}
+                }
+                self.write_x64_operand(dst, value)?;
             }
             "lea" => {
                 let dst = args.first().context("lea missing dst")?;
                 let src = args.get(1).context("lea missing src")?;
                 let value = self.eval_lea(src)?;
-                self.set(dst, value);
+                self.write_x64_operand(dst, value)?;
             }
-            "cmp" | "test" => {}
+            "push" => {
+                let src = args.first().context("push missing src")?;
+                let value = self.read_x64_operand(src)?;
+                let stack = self.get("rsp")?.wrapping_sub(8);
+                self.store_memory(stack as u64, value);
+                self.set("rsp", stack);
+            }
+            "pop" => {
+                let dst = args.first().context("pop missing dst")?;
+                let stack = self.get("rsp")?;
+                let value = self.load_memory(stack as u64);
+                self.set("rsp", stack.wrapping_add(8));
+                self.write_x64_operand(dst, value)?;
+            }
+            "leave" => {
+                let frame = self.get("rbp")?;
+                let saved = self.load_memory(frame as u64);
+                self.set("rsp", frame.wrapping_add(8));
+                self.set("rbp", saved);
+            }
+            "xchg" => {
+                if args.len() < 2 {
+                    bail!("x64 xchg at {:#x} requires 2 operands", instruction.address);
+                }
+                let left = self.read_x64_operand(&args[0])?;
+                let right = self.read_x64_operand(&args[1])?;
+                self.write_x64_operand(&args[0], right)?;
+                self.write_x64_operand(&args[1], left)?;
+            }
+            "nop" | "endbr64" => {}
             other => bail!(
                 "unsupported x64 instruction at {:#x}: {other}",
                 instruction.address
             ),
+        }
+        Ok(())
+    }
+
+    fn read_x64_operand(&self, operand: &str) -> Result<i64> {
+        if operand.contains('[') {
+            let (base, offset) = parse_x64_memory_operand(operand)?;
+            let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
+            Ok(self.load_memory(address))
+        } else if let Some(imm) = parse_x64_immediate(operand) {
+            Ok(imm)
+        } else {
+            self.get(operand)
+        }
+    }
+
+    fn write_x64_operand(&mut self, operand: &str, value: i64) -> Result<()> {
+        if operand.contains('[') {
+            let (base, offset) = parse_x64_memory_operand(operand)?;
+            let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
+            self.store_memory(address, value);
+        } else {
+            self.set(operand, value);
         }
         Ok(())
     }
@@ -563,7 +668,7 @@ impl RawMachine {
                 .with_context(|| format!("invalid lea scale in {term}"))?;
             return Ok(self.get(left)?.wrapping_mul(scale));
         }
-        if let Some(imm) = parse_immediate(term) {
+        if let Some(imm) = parse_x64_immediate(term) {
             return Ok(imm);
         }
         self.get(term)
@@ -628,6 +733,80 @@ fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
     Ok((base, offset))
 }
 
+fn parse_x64_memory_operand(mem: &str) -> Result<(String, i64)> {
+    let trimmed = mem.trim();
+    let start = trimmed
+        .find('[')
+        .with_context(|| format!("invalid x64 memory operand: {mem}"))?;
+    let end = trimmed[start..]
+        .find(']')
+        .map(|offset| start + offset)
+        .with_context(|| format!("invalid x64 memory operand: {mem}"))?;
+    let inner = &trimmed[start + 1..end];
+    let inner = inner.replace(' ', "");
+    if inner.contains('*') || inner.contains(',') {
+        bail!("unsupported x64 memory operand: {mem}");
+    }
+    let split = inner
+        .char_indices()
+        .find(|(index, character)| *index > 0 && (*character == '+' || *character == '-'))
+        .map(|(index, _)| index)
+        .unwrap_or(inner.len());
+    let base = inner[..split].trim();
+    if base.is_empty() {
+        bail!("x64 memory operand missing base: {mem}");
+    }
+    let offset = if split < inner.len() {
+        parse_x64_immediate(&inner[split..])
+            .with_context(|| format!("invalid x64 offset: {mem}"))?
+    } else {
+        0
+    };
+    Ok((base.to_string(), offset))
+}
+
+fn split_x64_operands(rest: &str) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for character in rest.chars() {
+        match character {
+            '[' => {
+                depth += 1;
+                current.push(character);
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                let operand = current.trim();
+                if !operand.is_empty() {
+                    operands.push(operand.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    let operand = current.trim();
+    if !operand.is_empty() {
+        operands.push(operand.to_string());
+    }
+    if operands.len() == 1
+        && operands[0].contains(char::is_whitespace)
+        && !operands[0].starts_with('[')
+    {
+        operands
+            .remove(0)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    } else {
+        operands
+    }
+}
+
 fn default_arg_register(arch: Architecture, index: usize) -> &'static str {
     match arch {
         Architecture::Arm64 => match index {
@@ -670,6 +849,21 @@ fn parse_immediate(value: &str) -> Option<i64> {
             });
     }
     cleaned.parse::<i64>().ok()
+}
+
+fn parse_x64_immediate(value: &str) -> Option<i64> {
+    let cleaned = value.trim().trim_start_matches('$');
+    if let Some(hex) = cleaned
+        .strip_suffix('h')
+        .or_else(|| cleaned.strip_suffix('H'))
+    {
+        let negative = hex.starts_with('-');
+        let digits = hex.strip_prefix('-').unwrap_or(hex);
+        return i64::from_str_radix(digits, 16)
+            .ok()
+            .map(|value| if negative { -value } else { value });
+    }
+    parse_immediate(cleaned)
 }
 
 fn is_ret(text: &str) -> bool {
@@ -728,7 +922,8 @@ impl<'a> SsaEvaluator<'a> {
                 .or_else(|| self.symbols.get(name).copied())
                 .with_context(|| format!("unbound ssa symbol {name}")),
             Operand::Deref { .. } => {
-                bail!("memory dereference is outside the v1 verification subset")
+                let address = self.eval_address(operand)?;
+                Ok(self.memory.get(&address).copied().unwrap_or(0))
             }
         }
     }
@@ -1064,6 +1259,7 @@ fn build_ssa_symbols(
         }
         Architecture::X86_64 => {
             symbols.insert("rsp".to_string(), STACK_BASE as i64);
+            symbols.insert("rbp".to_string(), 0);
         }
         _ => {}
     }
@@ -1202,6 +1398,174 @@ mod tests {
             vec![variable("a", "rdi"), variable("b", "rsi")],
         );
         let result = verify_function(Architecture::X86_64, &func, &[], &[], 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_stack_frame_push_pop_and_memory() {
+        let func = function(
+            "x64_stack_frame",
+            &[
+                "push rbp",
+                "mov rbp, rsp",
+                "mov [rbp - 8], rdi",
+                "mov [rbp - 16], rsi",
+                "mov rax, [rbp - 8]",
+                "add rax, [rbp - 16]",
+                "pop rbp",
+                "ret",
+            ],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![11, 31],
+            expected: Some(42),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_lea_base_index_scale() {
+        let func = function(
+            "x64_lea_index",
+            &["lea rax, [rdi + rsi*4]", "ret"],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![10, 3],
+            expected: Some(22),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_lea_scale_without_base() {
+        let func = function(
+            "x64_lea_scale_only",
+            &["lea rax, [rdi*2+5]", "ret"],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![12],
+            expected: Some(29),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_imul_memory_three_operand() {
+        let func = function(
+            "x64_imul_memory",
+            &[
+                "push rbp",
+                "mov rbp, rsp",
+                "mov [rbp - 8], rdi",
+                "imul rax, [rbp - 8], 3",
+                "pop rbp",
+                "ret",
+            ],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![9],
+            expected: Some(27),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_conditional_branch() {
+        let func = Function {
+            name: "x64_branch".to_string(),
+            address: 0x1000,
+            size: 0x18,
+            blocks: vec![
+                block(0x1000, &["cmp rdi, rsi", "jle 0x1010"]),
+                block(0x1008, &["mov rax, 23", "ret"]),
+                block(0x1010, &["mov rax, 11", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![variable("a", "rdi"), variable("b", "rsi")],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1004,
+                to: 0x1010,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1004,
+                to: 0x1008,
+                kind: ReferenceKind::BranchFalse,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![5, 3],
+                expected: Some(23),
+            },
+            TestVector {
+                args: vec![3, 5],
+                expected: Some(11),
+            },
+            TestVector {
+                args: vec![5, 5],
+                expected: Some(11),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_sub_instruction_updates_flags() {
+        let func = Function {
+            name: "x64_sub_flags".to_string(),
+            address: 0x1000,
+            size: 0x18,
+            blocks: vec![
+                block(0x1000, &["sub rdi, rsi", "je 0x1010"]),
+                block(0x1008, &["mov rax, 23", "ret"]),
+                block(0x1010, &["mov rax, 11", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![variable("a", "rdi"), variable("b", "rsi")],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1004,
+                to: 0x1010,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1004,
+                to: 0x1008,
+                kind: ReferenceKind::BranchFalse,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![5, 5],
+                expected: Some(11),
+            },
+            TestVector {
+                args: vec![5, 3],
+                expected: Some(23),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &func, &references, &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
