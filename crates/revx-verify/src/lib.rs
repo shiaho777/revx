@@ -1756,6 +1756,27 @@ mod tests {
     }
 
     #[test]
+    fn verifies_x64_32_bit_destination_zero_extends() {
+        let func = function(
+            "x64_eax_write",
+            &["mov eax, edi", "ret"],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![-1],
+                expected: Some(0xffff_ffff),
+            },
+            TestVector {
+                args: vec![7],
+                expected: Some(7),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
     fn reports_mismatch_against_expected_vector() {
         let func = function(
             "arm_add",
