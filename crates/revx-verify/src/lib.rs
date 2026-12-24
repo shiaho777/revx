@@ -342,7 +342,10 @@ impl RawMachine {
 
     fn exec_arm64(&mut self, instruction: &Instruction, text: &str) -> Result<()> {
         let first = text.split_whitespace().next().unwrap_or("");
-        if first == "str" || first == "ldr" {
+        if matches!(
+            first,
+            "str" | "ldr" | "strb" | "strh" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw"
+        ) {
             let rest = text[first.len()..].trim();
             let (reg, mem) = rest
                 .split_once(',')
@@ -350,10 +353,24 @@ impl RawMachine {
             let reg = reg.trim();
             let (base, offset) = parse_arm64_memory_operand(mem)?;
             let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
-            if first == "str" {
-                self.store_memory(address, self.get(reg)?);
+            if matches!(first, "str" | "strb" | "strh") {
+                let value = self.get(reg)?;
+                let stored = match first {
+                    "strb" => value & 0xff,
+                    "strh" => value & 0xffff,
+                    _ => value,
+                };
+                self.store_memory(address, stored);
             } else {
-                let value = self.load_memory(address);
+                let raw = self.load_memory(address);
+                let value = match first {
+                    "ldrb" => raw & 0xff,
+                    "ldrh" => raw & 0xffff,
+                    "ldrsb" => (raw as i8) as i64,
+                    "ldrsh" => (raw as i16) as i64,
+                    "ldrsw" => (raw as i32) as i64,
+                    _ => raw,
+                };
                 self.set(reg, value);
             }
             return Ok(());
@@ -409,8 +426,8 @@ impl RawMachine {
                 };
                 self.set(dst, value);
             }
-            "add" | "sub" | "adds" | "subs" | "mul" | "and" | "ands" | "orr" | "eor" | "lsl"
-            | "lsr" | "asr" => {
+            "add" | "sub" | "adds" | "subs" | "mul" | "sdiv" | "udiv" | "and" | "ands" | "orr"
+            | "eor" | "lsl" | "lsr" | "asr" => {
                 if args.len() < 3 {
                     bail!(
                         "arm64 {} at {:#x} requires 3 operands",
@@ -446,6 +463,20 @@ impl RawMachine {
                         lhs.wrapping_sub(rhs)
                     }
                     "mul" => lhs.wrapping_mul(rhs),
+                    "sdiv" => {
+                        if rhs == 0 {
+                            0
+                        } else {
+                            lhs.wrapping_div(rhs)
+                        }
+                    }
+                    "udiv" => {
+                        if rhs == 0 {
+                            0
+                        } else {
+                            ((lhs as u64) / (rhs as u64)) as i64
+                        }
+                    }
                     "and" => lhs & rhs,
                     "ands" => {
                         let result = lhs & rhs;
@@ -459,6 +490,22 @@ impl RawMachine {
                     "asr" => lhs >> (rhs as u32 & 63),
                     _ => unreachable!(),
                 };
+                self.set(dst, value);
+            }
+            "madd" => {
+                if args.len() < 4 {
+                    bail!(
+                        "arm64 {} at {:#x} requires 4 operands",
+                        opcode,
+                        instruction.address
+                    );
+                }
+                let dst = &args[0];
+                let left = self.get(&args[1])?;
+                let right = self.get(&args[2])?;
+                let addend = self.get(&args[3])?;
+                let product = left.wrapping_mul(right);
+                let value = addend.wrapping_add(product);
                 self.set(dst, value);
             }
             "neg" => {
@@ -1659,6 +1706,80 @@ mod tests {
             expected: Some(42),
         }];
         let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_byte_load_store_and_signed_load() {
+        let unsigned = function(
+            "arm_ldrb",
+            &[
+                "strb w0, [sp, #8]",
+                "ldrb w1, [sp, #8]",
+                "mov x0, x1",
+                "ret",
+            ],
+            vec![variable("a", "x0")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![300],
+            expected: Some(44),
+        }];
+        let result = verify_function(Architecture::Arm64, &unsigned, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+
+        let signed = function(
+            "arm_ldrsb",
+            &[
+                "strb w0, [sp, #8]",
+                "ldrsb x1, [sp, #8]",
+                "mov x0, x1",
+                "ret",
+            ],
+            vec![variable("a", "x0")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![200],
+            expected: Some(-56),
+        }];
+        let result = verify_function(Architecture::Arm64, &signed, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_sdiv_and_madd() {
+        let div = function(
+            "arm_sdiv",
+            &["sdiv x0, x0, x1", "ret"],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![17, 5],
+                expected: Some(3),
+            },
+            TestVector {
+                args: vec![-17, 5],
+                expected: Some(-3),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &div, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+
+        let madd = function(
+            "arm_madd",
+            &["madd x0, x0, x1, x2", "ret"],
+            vec![
+                variable("a", "x0"),
+                variable("b", "x1"),
+                variable("c", "x2"),
+            ],
+        );
+        let vectors = vec![TestVector {
+            args: vec![7, 5, 11],
+            expected: Some(46),
+        }];
+        let result = verify_function(Architecture::Arm64, &madd, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 

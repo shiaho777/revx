@@ -5884,17 +5884,125 @@ fn lift_arm64_instruction(
         | "ldursw" => {
             if let Some(dst) = extract_dest_reg_ref(text) {
                 let addr_operand = arm64_mem_addr(func, block, text, addr);
-                func.define(dst, block, SsaOp::Load { addr: addr_operand }, addr);
+                let loaded = func.push_inst(block, SsaOp::Load { addr: addr_operand }, addr);
+                let value = match opcode {
+                    "ldrb" | "ldurb" => {
+                        let masked = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::And,
+                                lhs: Operand::Value(loaded),
+                                rhs: Operand::Constant(0xff),
+                            },
+                            addr,
+                        );
+                        Operand::Value(masked)
+                    }
+                    "ldrh" | "ldurh" => {
+                        let masked = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::And,
+                                lhs: Operand::Value(loaded),
+                                rhs: Operand::Constant(0xffff),
+                            },
+                            addr,
+                        );
+                        Operand::Value(masked)
+                    }
+                    "ldrsb" => {
+                        let shift = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Shl,
+                                lhs: Operand::Value(loaded),
+                                rhs: Operand::Constant(56),
+                            },
+                            addr,
+                        );
+                        let value = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Sar,
+                                lhs: Operand::Value(shift),
+                                rhs: Operand::Constant(56),
+                            },
+                            addr,
+                        );
+                        Operand::Value(value)
+                    }
+                    "ldrsh" => {
+                        let shift = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Shl,
+                                lhs: Operand::Value(loaded),
+                                rhs: Operand::Constant(48),
+                            },
+                            addr,
+                        );
+                        let value = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Sar,
+                                lhs: Operand::Value(shift),
+                                rhs: Operand::Constant(48),
+                            },
+                            addr,
+                        );
+                        Operand::Value(value)
+                    }
+                    "ldrsw" | "ldursw" => {
+                        let shift = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Shl,
+                                lhs: Operand::Value(loaded),
+                                rhs: Operand::Constant(32),
+                            },
+                            addr,
+                        );
+                        let value = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Sar,
+                                lhs: Operand::Value(shift),
+                                rhs: Operand::Constant(32),
+                            },
+                            addr,
+                        );
+                        Operand::Value(value)
+                    }
+                    _ => Operand::Value(loaded),
+                };
+                func.define(dst, block, SsaOp::Copy { src: value }, addr);
             }
         }
 
         "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" => {
             if let Some((lhs, _)) = text.split_once(',') {
-                let value = lookup_or_symbol(
+                let mut value = lookup_or_symbol(
                     func,
                     lhs.split_whitespace().last().unwrap_or("").trim(),
                     block,
                 );
+                let mask = match opcode {
+                    "strb" | "sturb" => Some(0xff),
+                    "strh" | "sturh" => Some(0xffff),
+                    _ => None,
+                };
+                if let Some(mask) = mask {
+                    let masked = func.push_inst(
+                        block,
+                        SsaOp::BinOp {
+                            kind: BinOpKind::And,
+                            lhs: value,
+                            rhs: Operand::Constant(mask),
+                        },
+                        addr,
+                    );
+                    value = Operand::Value(masked);
+                }
                 let addr_operand = arm64_mem_addr(func, block, text, addr);
                 // Stores don't define a register, but we create a value for tracking.
                 let id = func.new_value_id();
