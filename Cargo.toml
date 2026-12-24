@@ -6,6 +6,7 @@ members = [
     "crates/revx-arch-arm64",
     "crates/revx-arch-x64",
     "crates/revx-core",
+    "crates/revx-corpus-bench",
     "crates/revx-daemon",
     "crates/revx-dex",
     "crates/revx-loader",

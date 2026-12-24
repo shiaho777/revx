@@ -1,0 +1,20 @@
+[package]
+name = "revx-corpus-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "revx-corpus-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+revx-core = { path = "../revx-core" }
+revx-workspace = { path = "../revx-workspace", default-features = false, features = ["sqlite-bundled"] }
+revx-daemon = { path = "../revx-daemon", default-features = false }
+revx-verify = { path = "../revx-verify" }

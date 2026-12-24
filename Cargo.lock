@@ -900,6 +900,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "revx-corpus-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "revx-core",
+ "revx-daemon",
+ "revx-verify",
+ "revx-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "revx-daemon"
 version = "0.1.0"
 dependencies = [

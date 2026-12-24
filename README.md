@@ -71,6 +71,8 @@ Decompiler fuzzing: `scripts/revx-fuzz.sh` runs the deterministic differential f
 
 Fuzz regression fixtures: `cargo run -p revx-verify --bin revx-fuzz -- --iterations N --emit-fixtures crates/revx-verify/tests/fixtures` writes one JSON fixture per mismatch with the full function, references, minimized args, and expected status. `scripts/revx-fuzz-regress.sh` replays every fixture in that directory and exits nonzero if any expected mismatch no longer reproduces or any expected verified case regresses.
 
+Real-compiler corpus benchmark: `scripts/revx-corpus-bench.sh` compiles `corpus/c/*.c` at `-O0` and `-O2` for `arm64` and `x86_64` with clang, runs `analysis_run` on every produced binary, then verifies every analyzed function through `verify_function`. It reports compiled/analyzed cases, function totals, verified/mismatch/unsupported rates, per-case times, mismatch function names, and unsupported instruction/reason frequency. The benchmark is a real compiler-output corpus, not a synthetic instruction-stream corpus; pass `--source`, `--opt`, `--arch`, `--cc`, `--profile`, and `--max-functions` to narrow a run.
+
 ## Commands
 
 The public command surface is constrained to the v1 plan:
