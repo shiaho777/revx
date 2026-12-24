@@ -6,6 +6,8 @@ use revx_core::{Architecture, BasicBlock, Function, Instruction, Reference, Vari
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod fuzz;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestVector {
     #[serde(default)]
@@ -64,6 +66,10 @@ pub fn default_vectors(argument_count: usize) -> Vec<TestVector> {
 struct RawMachine {
     arch: Architecture,
     regs: HashMap<String, i64>,
+    flag_n: bool,
+    flag_z: bool,
+    flag_c: bool,
+    flag_v: bool,
 }
 
 impl RawMachine {
@@ -77,7 +83,14 @@ impl RawMachine {
                 .unwrap_or_else(|| default_arg_register(arch, index).to_string());
             regs.insert(normalize_raw_register(&register), *value);
         }
-        Ok(Self { arch, regs })
+        Ok(Self {
+            arch,
+            regs,
+            flag_n: false,
+            flag_z: false,
+            flag_c: false,
+            flag_v: false,
+        })
     }
 
     fn get(&self, register: &str) -> Result<i64> {
@@ -91,6 +104,51 @@ impl RawMachine {
     fn set(&mut self, register: &str, value: i64) {
         let register = normalize_raw_register(register);
         self.regs.insert(register, value);
+    }
+
+    fn set_flags_sub(&mut self, left: i64, right: i64) {
+        let result = left.wrapping_sub(right);
+        self.flag_n = result < 0;
+        self.flag_z = result == 0;
+        self.flag_c = (left as u64) >= (right as u64);
+        self.flag_v = ((left ^ right) & (left ^ result)) < 0;
+    }
+
+    fn set_flags_add(&mut self, left: i64, right: i64) {
+        let result = left.wrapping_add(right);
+        self.flag_n = result < 0;
+        self.flag_z = result == 0;
+        self.flag_c = (left as u64) > u64::MAX - (right as u64);
+        self.flag_v = ((left ^ result) & (right ^ result)) < 0;
+    }
+
+    fn set_flags_logic(&mut self, result: i64) {
+        self.flag_n = result < 0;
+        self.flag_z = result == 0;
+        self.flag_c = false;
+        self.flag_v = false;
+    }
+
+    fn eval_cond(&self, cond: &str) -> bool {
+        match cond.trim_start_matches("b.") {
+            "eq" | "z" => self.flag_z,
+            "ne" | "nz" => !self.flag_z,
+            "mi" => self.flag_n,
+            "pl" => !self.flag_n,
+            "vs" => self.flag_v,
+            "vc" => !self.flag_v,
+            "cs" | "hs" => self.flag_c,
+            "cc" | "lo" => !self.flag_c,
+            "hi" => self.flag_c && !self.flag_z,
+            "ls" => !self.flag_c || self.flag_z,
+            "ge" => self.flag_n == self.flag_v,
+            "lt" => self.flag_n != self.flag_v,
+            "gt" => !self.flag_z && self.flag_n == self.flag_v,
+            "le" => self.flag_z || self.flag_n != self.flag_v,
+            "al" => true,
+            "nv" => false,
+            _ => false,
+        }
     }
 
     fn run(&mut self, blocks: &[BasicBlock], ret_register: &str, max_steps: usize) -> Result<i64> {
@@ -135,7 +193,8 @@ impl RawMachine {
                 };
                 self.set(dst, value);
             }
-            "add" | "sub" | "mul" | "and" | "orr" | "eor" | "lsl" | "lsr" | "asr" => {
+            "add" | "sub" | "adds" | "subs" | "mul" | "and" | "ands" | "orr" | "eor" | "lsl"
+            | "lsr" | "asr" => {
                 if args.len() < 3 {
                     bail!(
                         "arm64 {} at {:#x} requires 3 operands",
@@ -153,8 +212,21 @@ impl RawMachine {
                 let value = match opcode.as_str() {
                     "add" => lhs.wrapping_add(rhs),
                     "sub" => lhs.wrapping_sub(rhs),
+                    "adds" => {
+                        self.set_flags_add(lhs, rhs);
+                        lhs.wrapping_add(rhs)
+                    }
+                    "subs" => {
+                        self.set_flags_sub(lhs, rhs);
+                        lhs.wrapping_sub(rhs)
+                    }
                     "mul" => lhs.wrapping_mul(rhs),
                     "and" => lhs & rhs,
+                    "ands" => {
+                        let result = lhs & rhs;
+                        self.set_flags_logic(result);
+                        result
+                    }
                     "orr" => lhs | rhs,
                     "eor" => lhs ^ rhs,
                     "lsl" => ((lhs as u64) << (rhs as u32 & 63)) as i64,
@@ -169,7 +241,71 @@ impl RawMachine {
                 let src = args.get(1).context("neg missing src")?;
                 self.set(dst, self.get(src)?.wrapping_neg());
             }
-            "cmp" => {}
+            "cmp" => {
+                let lhs = args.first().context("cmp missing lhs")?;
+                let rhs = args.get(1).context("cmp missing rhs")?;
+                let left = if let Some(imm) = parse_immediate(lhs) {
+                    imm
+                } else {
+                    self.get(lhs)?
+                };
+                let right = if let Some(imm) = parse_immediate(rhs) {
+                    imm
+                } else {
+                    self.get(rhs)?
+                };
+                self.set_flags_sub(left, right);
+            }
+            "csel" | "csinc" | "csinv" | "csneg" => {
+                if args.len() < 4 {
+                    bail!(
+                        "arm64 {} at {:#x} requires 4 operands",
+                        opcode,
+                        instruction.address
+                    );
+                }
+                let dst = &args[0];
+                let true_value = self.get(&args[1])?;
+                let false_source = self.get(&args[2])?;
+                let condition = self.eval_cond(&args[3]);
+                let false_value = match opcode.as_str() {
+                    "csinc" => false_source.wrapping_add(1),
+                    "csinv" => !false_source,
+                    "csneg" => false_source.wrapping_neg(),
+                    _ => false_source,
+                };
+                self.set(dst, if condition { true_value } else { false_value });
+            }
+            "cinc" | "cneg" => {
+                if args.len() < 3 {
+                    bail!(
+                        "arm64 {} at {:#x} requires 3 operands",
+                        opcode,
+                        instruction.address
+                    );
+                }
+                let dst = &args[0];
+                let source = self.get(&args[1])?;
+                let condition = self.eval_cond(&args[2]);
+                let value = match opcode.as_str() {
+                    "cinc" => {
+                        if condition {
+                            source.wrapping_add(1)
+                        } else {
+                            source
+                        }
+                    }
+                    "cneg" => {
+                        if condition {
+                            source.wrapping_neg()
+                        } else {
+                            source
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.set(dst, value);
+            }
             other => bail!(
                 "unsupported arm64 instruction at {:#x}: {other}",
                 instruction.address
@@ -728,6 +864,113 @@ mod tests {
                 .unsupported_reasons
                 .iter()
                 .any(|reason| reason.contains("one basic block"))
+        );
+    }
+
+    fn four_args() -> Vec<Variable> {
+        vec![
+            variable("a", "x0"),
+            variable("b", "x1"),
+            variable("c", "x2"),
+            variable("d", "x3"),
+        ]
+    }
+
+    #[test]
+    fn verifies_arm64_cinc_uses_third_operand_as_condition() {
+        let func = function(
+            "arm_cinc",
+            &["cmp x0, x1", "cinc x0, x2, gt", "ret"],
+            four_args(),
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![5, 3, 10, 0],
+                expected: Some(11),
+            },
+            TestVector {
+                args: vec![3, 5, 10, 0],
+                expected: Some(10),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_cneg_uses_third_operand_as_condition() {
+        let func = function(
+            "arm_cneg",
+            &["cmp x0, x1", "cneg x0, x2, lt", "ret"],
+            four_args(),
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![3, 5, 10, 0],
+                expected: Some(-10),
+            },
+            TestVector {
+                args: vec![5, 3, 10, 0],
+                expected: Some(10),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_signed_csel_and_csneg() {
+        let csel = function(
+            "arm_csel",
+            &["cmp x0, x1", "csel x0, x2, x3, le", "ret"],
+            four_args(),
+        );
+        let csel_vectors = vec![
+            TestVector {
+                args: vec![3, 5, 10, 20],
+                expected: Some(10),
+            },
+            TestVector {
+                args: vec![5, 3, 10, 20],
+                expected: Some(20),
+            },
+        ];
+        let csel_result = verify_function(Architecture::Arm64, &csel, &[], &csel_vectors, 256);
+        assert_eq!(csel_result.status, "verified", "{csel_result:?}");
+
+        let csneg = function(
+            "arm_csneg",
+            &["cmp x0, x1", "csneg x0, x2, x3, ge", "ret"],
+            four_args(),
+        );
+        let csneg_vectors = vec![
+            TestVector {
+                args: vec![5, 3, 10, 20],
+                expected: Some(10),
+            },
+            TestVector {
+                args: vec![3, 5, 10, 20],
+                expected: Some(-20),
+            },
+        ];
+        let csneg_result = verify_function(Architecture::Arm64, &csneg, &[], &csneg_vectors, 256);
+        assert_eq!(csneg_result.status, "verified", "{csneg_result:?}");
+    }
+
+    #[test]
+    fn unsigned_condition_codes_are_reported_unsupported_not_wrong() {
+        let func = function(
+            "arm_unsigned_cond",
+            &["cmp x0, x1", "csel x0, x2, x3, hi", "ret"],
+            four_args(),
+        );
+        let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
+        assert_eq!(result.status, "unsupported", "{result:?}");
+        assert!(
+            result
+                .unsupported_reasons
+                .iter()
+                .any(|reason| reason.contains("unbound ssa symbol cond"))
         );
     }
 }

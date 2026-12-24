@@ -5811,14 +5811,12 @@ fn lift_arm64_instruction(
                     };
                     let t_op = read_op(func, t_reg);
                     let f_op = read_op(func, f_reg);
-                    let raw_cond = parts.get(3).map(|s| s.trim()).unwrap_or("");
-                    let inverted;
-                    let cond_str = if mnemonic == "cinc" || mnemonic == "cneg" {
-                        inverted = invert_arm64_cond(raw_cond);
-                        inverted.as_str()
+                    let cond_index = if mnemonic == "cinc" || mnemonic == "cneg" {
+                        2
                     } else {
-                        raw_cond
+                        3
                     };
+                    let cond_str = parts.get(cond_index).map(|s| s.trim()).unwrap_or("");
                     let emit_unary = |func: &mut SsaFunction, kind, src| {
                         let id = func.new_value_id();
                         func.values.push(SsaInstruction {
@@ -7744,36 +7742,14 @@ fn branch_targets(
 fn arm64_cond_kind(opcode: &str) -> Option<BinOpKind> {
     let code = opcode.strip_prefix("b.").unwrap_or(opcode);
     match code {
-        "eq" | "cs" => Some(BinOpKind::Eq),
-        "ne" | "cc" => Some(BinOpKind::Ne),
-        "lt" | "mi" | "lo" => Some(BinOpKind::Lt),
-        "le" | "ls" => Some(BinOpKind::Le),
-        "gt" | "hi" => Some(BinOpKind::Gt),
-        "ge" | "hs" | "pl" => Some(BinOpKind::Ge),
+        "eq" => Some(BinOpKind::Eq),
+        "ne" => Some(BinOpKind::Ne),
+        "lt" | "mi" => Some(BinOpKind::Lt),
+        "le" => Some(BinOpKind::Le),
+        "gt" => Some(BinOpKind::Gt),
+        "ge" | "pl" => Some(BinOpKind::Ge),
         _ => None,
     }
-}
-
-fn invert_arm64_cond(cond: &str) -> String {
-    let code = cond.strip_prefix("b.").unwrap_or(cond);
-    let inv = match code {
-        "eq" => "ne",
-        "ne" => "eq",
-        "cs" | "hs" => "cc",
-        "cc" | "lo" => "cs",
-        "mi" => "pl",
-        "pl" => "mi",
-        "vs" => "vc",
-        "vc" => "vs",
-        "hi" => "ls",
-        "ls" => "hi",
-        "ge" => "lt",
-        "lt" => "ge",
-        "gt" => "le",
-        "le" => "gt",
-        _ => return cond.to_string(),
-    };
-    inv.to_string()
 }
 
 fn materialize_flag_condition(

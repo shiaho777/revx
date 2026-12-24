@@ -1,0 +1,396 @@
+use crate::{VerificationMismatch, verify_function};
+use revx_core::{
+    Architecture, BasicBlock, Function, Instruction, Variable, VariableRole, VariableStorage,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzConfig {
+    pub iterations_per_arch: u64,
+    pub seed: u64,
+    pub max_steps: usize,
+    pub max_failures: usize,
+}
+
+impl Default for FuzzConfig {
+    fn default() -> Self {
+        Self {
+            iterations_per_arch: 500,
+            seed: 0x5eed_cafe,
+            max_steps: 5_000,
+            max_failures: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzFailure {
+    pub architecture: String,
+    pub iteration: u64,
+    pub instructions: Vec<String>,
+    pub mismatches: Vec<VerificationMismatch>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ArchitectureStats {
+    pub generated: u64,
+    pub verified: u64,
+    pub mismatches: u64,
+    pub unsupported: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzReport {
+    pub seed: u64,
+    pub iterations_per_arch: u64,
+    pub generated: u64,
+    pub verified: u64,
+    pub mismatches: u64,
+    pub unsupported: u64,
+    pub stats: std::collections::BTreeMap<String, ArchitectureStats>,
+    pub failures: Vec<FuzzFailure>,
+    pub unsupported_examples: Vec<FuzzFailure>,
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            0
+        } else {
+            (self.next() as usize) % bound
+        }
+    }
+}
+
+fn argument(name: &str, location: &str) -> Variable {
+    Variable {
+        name: name.to_string(),
+        role: VariableRole::Argument,
+        storage: VariableStorage::Register,
+        type_name: Some("int64_t".to_string()),
+        confidence: 1.0,
+        location: location.to_string(),
+        evidence_ids: Vec::new(),
+    }
+}
+
+fn make_function(
+    name: &str,
+    instructions: Vec<(u64, String)>,
+    arguments: Vec<Variable>,
+) -> Function {
+    let size = (instructions.len() as u64).saturating_mul(4).max(4);
+    let address = 0x1000;
+    Function {
+        name: name.to_string(),
+        address,
+        size,
+        blocks: vec![BasicBlock {
+            address,
+            size,
+            instructions: instructions
+                .into_iter()
+                .map(|(address, text)| Instruction {
+                    address,
+                    bytes: Arc::from("00000000"),
+                    text: Arc::from(text),
+                })
+                .collect(),
+        }],
+        stack_summary: None,
+        arguments,
+        locals: Vec::new(),
+        pseudocode: None,
+        evidence_ids: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn generate_arm64(iteration: u64, rng: &mut Rng) -> Function {
+    let arguments = vec![
+        argument("a", "x0"),
+        argument("b", "x1"),
+        argument("c", "x2"),
+        argument("d", "x3"),
+    ];
+    let regs = ["x0", "x1", "x2", "x3"];
+    let ops = [
+        "add", "sub", "mul", "and", "orr", "eor", "lsl", "lsr", "asr",
+    ];
+    let op_count = 2 + rng.below(7);
+    let mut instructions = Vec::new();
+    let mut address = 0x1000u64;
+    for _ in 0..op_count {
+        let dst = regs[rng.below(regs.len())];
+        let choice = rng.below(12);
+        if choice == 0 {
+            let src = regs[rng.below(regs.len())];
+            instructions.push((address, format!("mov {dst}, {src}")));
+        } else if choice == 1 {
+            let src = regs[rng.below(regs.len())];
+            instructions.push((address, format!("neg {dst}, {src}")));
+        } else {
+            let op = ops[rng.below(ops.len())];
+            let lhs = regs[rng.below(regs.len())];
+            let immediate = rng.below(2) == 0;
+            if immediate && matches!(op, "lsl" | "lsr" | "asr") {
+                let shift = rng.below(64);
+                instructions.push((address, format!("{op} {dst}, {lhs}, #{shift}")));
+            } else if immediate && matches!(op, "add" | "sub" | "and" | "orr" | "eor") {
+                let value = rng.below(256);
+                instructions.push((address, format!("{op} {dst}, {lhs}, #{value}")));
+            } else {
+                let rhs = regs[rng.below(regs.len())];
+                instructions.push((address, format!("{op} {dst}, {lhs}, {rhs}")));
+            }
+        }
+        address += 4;
+    }
+    if rng.below(2) == 0 {
+        let cmp_lhs = regs[rng.below(regs.len())];
+        let cmp_rhs = regs[rng.below(regs.len())];
+        instructions.push((address, format!("cmp {cmp_lhs}, {cmp_rhs}")));
+        address += 4;
+        let conds = ["eq", "ne", "lt", "le", "gt", "ge"];
+        let cond = conds[rng.below(conds.len())];
+        let dst = regs[rng.below(regs.len())];
+        match rng.below(6) {
+            0 => {
+                let t = regs[rng.below(regs.len())];
+                let f = regs[rng.below(regs.len())];
+                instructions.push((address, format!("csel {dst}, {t}, {f}, {cond}")));
+            }
+            1 => {
+                let t = regs[rng.below(regs.len())];
+                let f = regs[rng.below(regs.len())];
+                instructions.push((address, format!("csinc {dst}, {t}, {f}, {cond}")));
+            }
+            2 => {
+                let t = regs[rng.below(regs.len())];
+                let f = regs[rng.below(regs.len())];
+                instructions.push((address, format!("csinv {dst}, {t}, {f}, {cond}")));
+            }
+            3 => {
+                let t = regs[rng.below(regs.len())];
+                let f = regs[rng.below(regs.len())];
+                instructions.push((address, format!("csneg {dst}, {t}, {f}, {cond}")));
+            }
+            4 => {
+                let src = regs[rng.below(regs.len())];
+                instructions.push((address, format!("cinc {dst}, {src}, {cond}")));
+            }
+            _ => {
+                let src = regs[rng.below(regs.len())];
+                instructions.push((address, format!("cneg {dst}, {src}, {cond}")));
+            }
+        }
+        address += 4;
+    }
+    instructions.push((address, "ret".to_string()));
+    make_function(
+        &format!("fuzz_arm64_{iteration:06}"),
+        instructions,
+        arguments,
+    )
+}
+
+fn generate_x64(iteration: u64, rng: &mut Rng) -> Function {
+    let arguments = vec![
+        argument("a", "rdi"),
+        argument("b", "rsi"),
+        argument("c", "rdx"),
+        argument("d", "rcx"),
+    ];
+    let regs = ["rdi", "rsi", "rdx", "rcx"];
+    let ops = [
+        "add", "sub", "imul", "and", "or", "xor", "shl", "shr", "sar",
+    ];
+    let op_count = 1 + rng.below(7);
+    let mut instructions = vec![(0x1000u64, "mov rax, rdi".to_string())];
+    let mut address = 0x1004u64;
+    for _ in 0..op_count {
+        let choice = rng.below(12);
+        if choice == 0 {
+            let src = regs[rng.below(regs.len())];
+            instructions.push((address, format!("mov rax, {src}")));
+        } else if choice == 1 {
+            let value = rng.below(1_000_000) as i64 - 500_000;
+            instructions.push((address, format!("mov rax, {value}")));
+        } else if choice == 2 {
+            let value = rng.below(1_000_000) as i64 - 500_000;
+            instructions.push((address, format!("add rax, {value}")));
+        } else if choice == 3 {
+            let shift = rng.below(64);
+            let op = ["shl", "shr", "sar"][rng.below(3)];
+            instructions.push((address, format!("{op} rax, {shift}")));
+        } else {
+            let op = ops[rng.below(ops.len())];
+            let src = regs[rng.below(regs.len())];
+            let value = rng.below(1_000_000) as i64 - 500_000;
+            if rng.below(3) == 0 {
+                instructions.push((address, format!("{op} rax, {value}")));
+            } else {
+                instructions.push((address, format!("{op} rax, {src}")));
+            }
+        }
+        address += 4;
+    }
+    instructions.push((address, "ret".to_string()));
+    make_function(&format!("fuzz_x64_{iteration:06}"), instructions, arguments)
+}
+
+fn record_failure(
+    failures: &mut Vec<FuzzFailure>,
+    max_failures: usize,
+    architecture: &str,
+    iteration: u64,
+    function: &Function,
+    mismatches: Vec<VerificationMismatch>,
+    reason: String,
+) {
+    if failures.len() >= max_failures {
+        return;
+    }
+    failures.push(FuzzFailure {
+        architecture: architecture.to_string(),
+        iteration,
+        instructions: function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .map(|instruction| instruction.text.to_string())
+            .collect(),
+        mismatches,
+        reason,
+    });
+}
+
+pub fn run_campaign(config: &FuzzConfig) -> FuzzReport {
+    let mut report = FuzzReport {
+        seed: config.seed,
+        iterations_per_arch: config.iterations_per_arch,
+        generated: 0,
+        verified: 0,
+        mismatches: 0,
+        unsupported: 0,
+        stats: std::collections::BTreeMap::new(),
+        failures: Vec::new(),
+        unsupported_examples: Vec::new(),
+    };
+    let max_failures = config.max_failures.max(1);
+    for (arch, seed_offset) in [
+        (Architecture::Arm64, 0u64),
+        (Architecture::X86_64, 0x9e37_79b9_7f4a_7c15),
+    ] {
+        let arch_key = format!("{arch:?}").to_ascii_lowercase();
+        let stats = report.stats.entry(arch_key.clone()).or_default();
+        let mut rng = Rng::new(config.seed.wrapping_add(seed_offset));
+        for iteration in 0..config.iterations_per_arch {
+            let function = match arch {
+                Architecture::Arm64 => generate_arm64(iteration, &mut rng),
+                Architecture::X86_64 => generate_x64(iteration, &mut rng),
+                _ => unreachable!(),
+            };
+            let result = verify_function(arch, &function, &[], &[], config.max_steps);
+            report.generated += 1;
+            stats.generated += 1;
+            match result.status.as_str() {
+                "verified" => {
+                    report.verified += 1;
+                    stats.verified += 1;
+                }
+                "mismatch" => {
+                    report.mismatches += 1;
+                    stats.mismatches += 1;
+                    record_failure(
+                        &mut report.failures,
+                        max_failures,
+                        &arch_key,
+                        iteration,
+                        &function,
+                        result.mismatches,
+                        "raw instruction interpreter and lifted SSA interpreter disagree"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    report.unsupported += 1;
+                    stats.unsupported += 1;
+                    record_failure(
+                        &mut report.unsupported_examples,
+                        max_failures,
+                        &arch_key,
+                        iteration,
+                        &function,
+                        Vec::new(),
+                        result.unsupported_reasons.join("; "),
+                    );
+                }
+            }
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn campaign_is_deterministic_for_same_seed() {
+        let config = FuzzConfig {
+            iterations_per_arch: 40,
+            seed: 0x1234_5678,
+            max_steps: 2_000,
+            max_failures: 4,
+        };
+        let left = run_campaign(&config);
+        let right = run_campaign(&config);
+        assert_eq!(left.generated, 80);
+        assert_eq!(
+            left.verified + left.mismatches + left.unsupported,
+            left.generated
+        );
+        assert_eq!(
+            serde_json::to_value(&left).expect("left json"),
+            serde_json::to_value(&right).expect("right json")
+        );
+        assert!(left.stats.contains_key("arm64"));
+        assert!(left.stats.contains_key("x86_64"));
+    }
+
+    #[test]
+    fn seeded_generators_produce_terminating_functions() {
+        let mut rng = Rng::new(99);
+        for iteration in 0..20 {
+            let arm = generate_arm64(iteration, &mut rng);
+            let x64 = generate_x64(iteration, &mut rng);
+            for function in [arm, x64] {
+                assert_eq!(function.blocks.len(), 1);
+                let last = function.blocks[0]
+                    .instructions
+                    .last()
+                    .expect("instructions");
+                assert_eq!(last.text.as_ref(), "ret");
+                assert!(!function.blocks[0].instructions.is_empty());
+            }
+        }
+    }
+}

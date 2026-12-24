@@ -67,6 +67,8 @@ Benchmarks: `scripts/bench.sh` runs the criterion suite (`cargo bench -p revx-an
 
 Agent toolchain benchmark: `scripts/revx-bench.sh` runs the hermetic `revx-bench` suite and writes `target/revx-bench/<stamp>/report.json`. It covers MCP discovery, async tasks, provenance gating, interprocedural analysis, patch diff, investigation state, and differential verification, reporting `solve_rate`, stage score, tool calls, estimated tokens, peak response size, false-claim rate, and untrusted-boundary coverage. It is a deterministic backend baseline, not a claim about frontier LLM task success.
 
+Decompiler fuzzing: `scripts/revx-fuzz.sh` runs the deterministic differential fuzzer against single-block ARM64 and x86_64 integer functions. It generates pseudo-random instruction streams, including ARM64 `cmp` plus `csel`/`csinc`/`csinv`/`csneg`/`cinc`/`cneg` with signed condition codes, executes them through both the raw instruction interpreter and the lifted SSA interpreter, and reports verified, mismatch, and unsupported counts with minimized reproducer instruction lists. The runner accepts `ITERATIONS` and `SEED` environment variables and exits nonzero when a mismatch is found. Current coverage is the same single-block integer subset as `verify_function`; memory, branches, phis, and multi-block control flow are the next expansion targets. Unsigned/overflow ARM64 condition codes such as `hi`, `ls`, `cs`, `cc`, `mi`, and `vs` are currently reported unsupported rather than silently miscompiled.
+
 ## Commands
 
 The public command surface is constrained to the v1 plan:
