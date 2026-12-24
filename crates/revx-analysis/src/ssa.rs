@@ -6897,6 +6897,9 @@ fn reg_def_at_exit(
     if depth > 16 {
         return None;
     }
+    if let Some(id) = func.block_defs(block).and_then(|defs| defs.get(reg)) {
+        return Some(*id);
+    }
     if let Some(id) = reg_def_before(func, reg, block, u64::MAX) {
         return Some(id);
     }

@@ -1322,6 +1322,129 @@ mod tests {
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
+    #[test]
+    fn verifies_arm64_join_merge_reads_and_rewrites_x0() {
+        let func = Function {
+            name: "arm_join_self_update".to_string(),
+            address: 0x1000,
+            size: 0x28,
+            blocks: vec![
+                block(
+                    0x1000,
+                    &["add x0, x1, x2", "cmp x0, x1", "b.eq 0x1018", "nop"],
+                ),
+                block(0x1010, &["add x0, x2, #1", "b 0x1020"]),
+                block(0x1018, &["sub x0, x2, #3", "b 0x1020"]),
+                block(0x1020, &["add x0, x0, x3", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![
+                variable("a", "x0"),
+                variable("b", "x1"),
+                variable("c", "x2"),
+                variable("d", "x3"),
+            ],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1008,
+                to: 0x1018,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1008,
+                to: 0x1010,
+                kind: ReferenceKind::BranchFalse,
+            },
+            Reference {
+                from: 0x1014,
+                to: 0x1020,
+                kind: ReferenceKind::Jump,
+            },
+            Reference {
+                from: 0x101c,
+                to: 0x1020,
+                kind: ReferenceKind::Jump,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![0, 0, 0, 0],
+                expected: Some(-3),
+            },
+            TestVector {
+                args: vec![1, 2, 3, 4],
+                expected: Some(8),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    #[ignore = "loop phi lifting currently folds header operands to entry copies"]
+    fn verifies_arm64_counted_loop_with_phi() {
+        let func = Function {
+            name: "arm_loop".to_string(),
+            address: 0x1000,
+            size: 0x28,
+            blocks: vec![
+                block(0x1000, &["and x0, x0, #7", "mov x2, #0", "mov x3, #0"]),
+                block(0x100c, &["cmp x3, x0", "b.ge 0x1020"]),
+                block(0x1014, &["add x2, x2, x1", "add x3, x3, #1", "b 0x100c"]),
+                block(0x1020, &["mov x0, x2", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![
+                variable("a", "x0"),
+                variable("b", "x1"),
+                variable("c", "x2"),
+                variable("d", "x3"),
+            ],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1010,
+                to: 0x1020,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1010,
+                to: 0x1014,
+                kind: ReferenceKind::BranchFalse,
+            },
+            Reference {
+                from: 0x101c,
+                to: 0x100c,
+                kind: ReferenceKind::Jump,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![3, 5, 0, 0],
+                expected: Some(15),
+            },
+            TestVector {
+                args: vec![0, 5, 0, 0],
+                expected: Some(0),
+            },
+            TestVector {
+                args: vec![10, 3, 0, 0],
+                expected: Some(6),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 512);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
     fn four_args() -> Vec<Variable> {
         vec![
             variable("a", "x0"),

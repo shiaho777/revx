@@ -161,6 +161,20 @@ fn generate_arm64_case(iteration: u64, rng: &mut Rng) -> (Function, Vec<Referenc
         let lhs = regs[rng.below(regs.len())];
         let rhs = regs[rng.below(regs.len())];
         let cond = ["eq", "ne", "lt", "le", "gt", "ge"][rng.below(6)];
+        let (merge_block, size) = if rng.below(2) == 0 {
+            (make_block(0x1020, vec![(0x1020, "ret".to_string())]), 0x24)
+        } else {
+            (
+                make_block(
+                    0x1020,
+                    vec![
+                        (0x1020, "add x0, x0, x3".to_string()),
+                        (0x1024, "ret".to_string()),
+                    ],
+                ),
+                0x28,
+            )
+        };
         let blocks = vec![
             make_block(
                 0x1000,
@@ -185,7 +199,7 @@ fn generate_arm64_case(iteration: u64, rng: &mut Rng) -> (Function, Vec<Referenc
                     (0x101c, "b 0x1020".to_string()),
                 ],
             ),
-            make_block(0x1020, vec![(0x1020, "ret".to_string())]),
+            merge_block,
         ];
         let references = vec![
             Reference {
@@ -212,7 +226,7 @@ fn generate_arm64_case(iteration: u64, rng: &mut Rng) -> (Function, Vec<Referenc
         let function = Function {
             name: format!("fuzz_arm64_branch_{iteration:06}"),
             address: 0x1000,
-            size: 0x24,
+            size,
             blocks,
             stack_summary: None,
             arguments,
