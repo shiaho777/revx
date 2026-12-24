@@ -1,7 +1,9 @@
+pub mod native_oracle;
+
 use anyhow::{Context, Result, bail};
 use revx_core::{AnalysisProfile, AnalysisRunRequest, CapabilityRequest, CapabilityResponse};
 use revx_daemon::CapabilityService;
-use revx_verify::{VerificationMismatch, verify_function};
+use revx_verify::{TestVector, VerificationMismatch, verify_function};
 use revx_workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -80,6 +82,12 @@ pub struct CorpusCaseReport {
     pub unsupported_reasons: BTreeMap<String, usize>,
     #[serde(default)]
     pub external: Option<ExternalReport>,
+    #[serde(default)]
+    pub native_oracle_vectors: usize,
+    #[serde(default)]
+    pub oracle_verified: usize,
+    #[serde(default)]
+    pub oracle_mismatch: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +139,9 @@ pub struct CorpusSummary {
     pub external_missing_revx_instructions: usize,
     pub external_extra_revx_instructions: usize,
     pub external_mnemonic_match_rate: f64,
+    pub native_oracle_vectors: usize,
+    pub oracle_verified: usize,
+    pub oracle_mismatch: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +411,7 @@ fn analyze_binary(
     optimization: &str,
     architecture: &str,
     config: &CorpusConfig,
+    oracle_vectors: &HashMap<String, Vec<TestVector>>,
 ) -> Result<CorpusCaseReport> {
     let workspace_dir = tempdir().context("create corpus workspace")?;
     Workspace::init(workspace_dir.path(), "revx-corpus-bench", None)
@@ -432,20 +444,42 @@ fn analyze_binary(
     let mut unsupported_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut verify_ms = 0u128;
     let mut analyzed_functions = 0usize;
+    let mut native_oracle_vectors = 0usize;
+    let mut oracle_verified = 0usize;
+    let mut oracle_mismatch = 0usize;
     for function in functions.iter().take(limit) {
         analyzed_functions += 1;
         let started = Instant::now();
-        let result = verify_function(arch_enum, function, &references, &[], config.max_steps);
+        let expected_vectors = oracle_vectors
+            .get(&function.name)
+            .cloned()
+            .unwrap_or_default();
+        let uses_oracle = !expected_vectors.is_empty();
+        let result = verify_function(
+            arch_enum,
+            function,
+            &references,
+            &expected_vectors,
+            config.max_steps,
+        );
         verify_ms += started.elapsed().as_millis();
         match result.status.as_str() {
             "verified" => {
                 verified += 1;
+                if uses_oracle {
+                    native_oracle_vectors += expected_vectors.len();
+                    oracle_verified += 1;
+                }
                 if verified_functions.len() < 12 {
                     verified_functions.push(format!("{}@{:#x}", function.name, function.address));
                 }
             }
             "mismatch" => {
                 mismatch += 1;
+                if uses_oracle {
+                    native_oracle_vectors += expected_vectors.len();
+                    oracle_mismatch += 1;
+                }
                 if mismatch_functions.len() < 12 {
                     let reason = result
                         .mismatches
@@ -511,6 +545,9 @@ fn analyze_binary(
         mismatch_details,
         unsupported_reasons,
         external: Some(external),
+        native_oracle_vectors,
+        oracle_verified,
+        oracle_mismatch,
     })
 }
 
@@ -545,6 +582,9 @@ fn failed_case(
         mismatch_details: Vec::new(),
         unsupported_reasons: BTreeMap::new(),
         external: None,
+        native_oracle_vectors: 0,
+        oracle_verified: 0,
+        oracle_mismatch: 0,
     }
 }
 
@@ -567,7 +607,24 @@ pub fn run_corpus(config: &CorpusConfig) -> Result<CorpusReport> {
         };
         let source_path = build_dir.path().join(format!("{source_name}.c"));
         std::fs::write(&source_path, source).with_context(|| format!("write {source_name}.c"))?;
+        let host_arch = native_oracle::host_arch();
         for optimization in &config.optimizations {
+            let oracle_vectors = if host_arch == "unknown"
+                || !config
+                    .architectures
+                    .iter()
+                    .any(|architecture| architecture == host_arch)
+            {
+                HashMap::new()
+            } else {
+                native_oracle::build_oracle_vectors(
+                    &compiler,
+                    source_name,
+                    &source_path,
+                    optimization,
+                    build_dir.path(),
+                )
+            };
             for architecture in &config.architectures {
                 let binary_path = build_dir
                     .path()
@@ -585,6 +642,7 @@ pub fn run_corpus(config: &CorpusConfig) -> Result<CorpusReport> {
                         optimization,
                         architecture,
                         config,
+                        &oracle_vectors,
                     ) {
                         Ok(report) => cases.push(report),
                         Err(error) => cases.push(failed_case(
@@ -675,6 +733,9 @@ fn summarize(cases: &[CorpusCaseReport]) -> CorpusSummary {
     } else {
         external_mnemonic_matches as f64 / external_overlapping_instructions as f64
     };
+    let native_oracle_vectors: usize = cases.iter().map(|case| case.native_oracle_vectors).sum();
+    let oracle_verified: usize = cases.iter().map(|case| case.oracle_verified).sum();
+    let oracle_mismatch: usize = cases.iter().map(|case| case.oracle_mismatch).sum();
     let denominator = analyzed_functions.max(1) as f64;
     CorpusSummary {
         cases_total,
@@ -698,6 +759,9 @@ fn summarize(cases: &[CorpusCaseReport]) -> CorpusSummary {
         external_missing_revx_instructions,
         external_extra_revx_instructions,
         external_mnemonic_match_rate,
+        native_oracle_vectors,
+        oracle_verified,
+        oracle_mismatch,
     }
 }
 
@@ -747,6 +811,12 @@ pub fn markdown_summary(report: &CorpusReport) -> String {
         report.summary.external_mnemonic_match_rate * 100.0,
         report.summary.external_missing_revx_instructions,
         report.summary.external_extra_revx_instructions
+    ));
+    lines.push(format!(
+        "- native C oracle: vectors {}, oracle-backed verified {}, oracle-backed mismatch {}",
+        report.summary.native_oracle_vectors,
+        report.summary.oracle_verified,
+        report.summary.oracle_mismatch
     ));
     lines.push(String::new());
     lines.push(

@@ -6012,16 +6012,40 @@ fn lift_arm64_binop(
     let Some(src2_raw) = parts.next() else {
         return;
     };
+    let shift_raw = parts.next().map(str::trim).unwrap_or("");
     let src1 = src1.trim();
     let src2_raw = src2_raw.trim();
 
     let lhs = lookup_or_symbol(func, src1, block);
-    let rhs = if let Some(imm) = parse_arm64_imm(src2_raw) {
+    let mut rhs = if let Some(imm) = parse_arm64_imm(src2_raw) {
         Operand::Constant(imm)
     } else {
         let clean = src2_raw.split_whitespace().next().unwrap_or(src2_raw);
         lookup_or_symbol(func, clean, block)
     };
+    if !shift_raw.is_empty() {
+        let mut tokens = shift_raw.split_whitespace();
+        let shift = tokens.next().unwrap_or("");
+        let amount = tokens.next().and_then(parse_arm64_imm).unwrap_or(0);
+        let shift_kind = match shift {
+            "lsl" => Some(BinOpKind::Shl),
+            "lsr" => Some(BinOpKind::Shr),
+            "asr" => Some(BinOpKind::Sar),
+            _ => None,
+        };
+        if let Some(shift_kind) = shift_kind {
+            let shifted = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: shift_kind,
+                    lhs: rhs,
+                    rhs: Operand::Constant(amount),
+                },
+                addr,
+            );
+            rhs = Operand::Value(shifted);
+        }
+    }
 
     func.define(dst, block, SsaOp::BinOp { kind, lhs, rhs }, addr);
 }

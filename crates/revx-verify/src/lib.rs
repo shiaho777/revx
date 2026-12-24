@@ -345,11 +345,20 @@ impl RawMachine {
                 }
                 let dst = &args[0];
                 let lhs = self.get(&args[1])?;
-                let rhs = if let Some(imm) = parse_immediate(&args[2]) {
+                let mut rhs = if let Some(imm) = parse_immediate(&args[2]) {
                     imm
                 } else {
                     self.get(&args[2])?
                 };
+                if args.len() >= 5 && matches!(args[3].as_str(), "lsl" | "lsr" | "asr") {
+                    let amount = parse_immediate(&args[4]).unwrap_or(0) as u32 & 63;
+                    rhs = match args[3].as_str() {
+                        "lsl" => ((rhs as u64) << amount) as i64,
+                        "lsr" => ((rhs as u64) >> amount) as i64,
+                        "asr" => rhs >> amount,
+                        _ => rhs,
+                    };
+                }
                 let value = match opcode.as_str() {
                     "add" => lhs.wrapping_add(rhs),
                     "sub" => lhs.wrapping_sub(rhs),
@@ -1139,6 +1148,21 @@ mod tests {
             expected: Some(0xffff_ffff),
         }];
         let result = verify_function(Architecture::Arm64, &negative, &[], &vectors, 64);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_shifted_register_operands() {
+        let func = function(
+            "arm_shifted_regs",
+            &["eor x0, x0, x1, lsr #3", "add x0, x0, x1, lsl #2", "ret"],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![240, 60],
+            expected: Some(487),
+        }];
+        let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 64);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
