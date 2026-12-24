@@ -1,4 +1,4 @@
-use crate::{VerificationMismatch, verify_function};
+use crate::{TestVector, VerificationMismatch, verify_function};
 use revx_core::{
     Architecture, BasicBlock, Function, Instruction, Reference, ReferenceKind, Variable,
     VariableRole, VariableStorage,
@@ -34,6 +34,8 @@ pub struct FuzzFailure {
     pub blocks: Vec<Vec<String>>,
     #[serde(default)]
     pub references: Vec<Reference>,
+    #[serde(default)]
+    pub minimized_args: Option<Vec<i64>>,
     pub mismatches: Vec<VerificationMismatch>,
     pub reason: String,
 }
@@ -154,7 +156,74 @@ fn generate_arm64_case(iteration: u64, rng: &mut Rng) -> (Function, Vec<Referenc
         argument("c", "x2"),
         argument("d", "x3"),
     ];
-    if rng.below(2) == 0 {
+    let mode = rng.below(3);
+    if mode == 0 {
+        let mask = [1, 3, 7, 15][rng.below(4)];
+        let initial = rng.below(16);
+        let blocks = vec![
+            make_block(
+                0x1000,
+                vec![
+                    (0x1000, format!("and x0, x0, #{mask}")),
+                    (0x1004, format!("mov x2, #{initial}")),
+                    (0x1008, "mov x3, #0".to_string()),
+                ],
+            ),
+            make_block(
+                0x100c,
+                vec![
+                    (0x100c, "cmp x3, x0".to_string()),
+                    (0x1010, "b.ge 0x1020".to_string()),
+                ],
+            ),
+            make_block(
+                0x1014,
+                vec![
+                    (0x1014, "add x2, x2, x1".to_string()),
+                    (0x1018, "add x3, x3, #1".to_string()),
+                    (0x101c, "b 0x100c".to_string()),
+                ],
+            ),
+            make_block(
+                0x1020,
+                vec![
+                    (0x1020, "mov x0, x2".to_string()),
+                    (0x1024, "ret".to_string()),
+                ],
+            ),
+        ];
+        let references = vec![
+            Reference {
+                from: 0x1010,
+                to: 0x1020,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1010,
+                to: 0x1014,
+                kind: ReferenceKind::BranchFalse,
+            },
+            Reference {
+                from: 0x101c,
+                to: 0x100c,
+                kind: ReferenceKind::Jump,
+            },
+        ];
+        let function = Function {
+            name: format!("fuzz_arm64_loop_{iteration:06}"),
+            address: 0x1000,
+            size: 0x28,
+            blocks,
+            stack_summary: None,
+            arguments,
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        return (function, references);
+    }
+    if mode == 1 {
         let regs = ["x0", "x1", "x2", "x3"];
         let op = ["add", "sub", "eor"][rng.below(3)];
         let dst = regs[rng.below(regs.len())];
@@ -401,9 +470,52 @@ fn failure_record(
             })
             .collect(),
         references: references.to_vec(),
+        minimized_args: None,
         mismatches,
         reason,
     }
+}
+
+pub fn minimize_args<F>(initial: &[i64], is_failure: F) -> Option<Vec<i64>>
+where
+    F: Fn(&[i64]) -> bool,
+{
+    if !is_failure(initial) {
+        return None;
+    }
+    let mut current = initial.to_vec();
+    for _ in 0..8 {
+        let mut changed = false;
+        for index in 0..current.len() {
+            let original = current[index];
+            if original == 0 {
+                continue;
+            }
+            let toward_zero = if original > 0 {
+                original - 1
+            } else {
+                original + 1
+            };
+            let mut candidates = vec![0, original / 2, toward_zero];
+            candidates.sort_unstable();
+            candidates.dedup();
+            for candidate in candidates {
+                if candidate == original {
+                    continue;
+                }
+                current[index] = candidate;
+                if is_failure(&current) {
+                    changed = true;
+                    break;
+                }
+                current[index] = original;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Some(current)
 }
 
 fn record_failure(failures: &mut Vec<FuzzFailure>, max_failures: usize, record: FuzzFailure) {
@@ -449,7 +561,7 @@ pub fn run_campaign(config: &FuzzConfig) -> FuzzReport {
                 "mismatch" => {
                     report.mismatches += 1;
                     stats.mismatches += 1;
-                    let record = failure_record(
+                    let mut record = failure_record(
                         &arch_key,
                         iteration,
                         &function,
@@ -458,6 +570,24 @@ pub fn run_campaign(config: &FuzzConfig) -> FuzzReport {
                         "raw instruction interpreter and lifted SSA interpreter disagree"
                             .to_string(),
                     );
+                    if let Some(first) = record.mismatches.first() {
+                        let initial = first.args.clone();
+                        record.minimized_args = minimize_args(&initial, |candidate| {
+                            let vector = TestVector {
+                                args: candidate.to_vec(),
+                                expected: None,
+                            };
+                            verify_function(
+                                arch,
+                                &function,
+                                &references,
+                                &[vector],
+                                config.max_steps,
+                            )
+                            .status
+                                == "mismatch"
+                        });
+                    }
                     record_failure(&mut report.failures, max_failures, record);
                 }
                 _ => {
@@ -525,5 +655,18 @@ mod tests {
                 assert!(!function.blocks.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn minimizes_counterexample_arguments_toward_zero() {
+        let minimized = minimize_args(&[13, 7, 9], |args| args.iter().any(|value| *value >= 5))
+            .expect("initial vector is a failure");
+        assert_eq!(minimized, vec![0, 0, 5]);
+        assert!(
+            minimize_args(&[0, 0, 5], |args| { args.iter().any(|value| *value >= 5) }).is_some()
+        );
+        assert!(
+            minimize_args(&[0, 0, 4], |args| { args.iter().any(|value| *value >= 5) }).is_none()
+        );
     }
 }

@@ -78,6 +78,9 @@ fn run() -> Result<()> {
             "first mismatch [{} iter {}]: {} :: {:?}",
             failure.architecture, failure.iteration, failure.reason, failure.instructions
         );
+        if let Some(args) = &failure.minimized_args {
+            println!("minimized args: {args:?}");
+        }
     }
     if let Some(failure) = report.unsupported_examples.first() {
         println!(

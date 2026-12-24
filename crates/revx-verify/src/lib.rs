@@ -1386,7 +1386,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "loop phi lifting currently folds header operands to entry copies"]
     fn verifies_arm64_counted_loop_with_phi() {
         let func = Function {
             name: "arm_loop".to_string(),
