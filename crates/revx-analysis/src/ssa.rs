@@ -5850,6 +5850,98 @@ fn lift_arm64_instruction(
         "asr" => {
             lift_arm64_binop(text, BinOpKind::Sar, block, func, addr);
         }
+        "ror" => {
+            let Some(dst) = extract_dest_reg_ref(text) else {
+                return;
+            };
+            let Some((_, rest)) = text.split_once(' ') else {
+                return;
+            };
+            let mut parts = rest.split(',').map(str::trim);
+            let _dst = parts.next();
+            let Some(src1) = parts.next() else {
+                return;
+            };
+            let Some(src2_raw) = parts.next() else {
+                return;
+            };
+            let value = lookup_or_symbol(func, src1.trim(), block);
+            let amount = if let Some(imm) = parse_arm64_imm(src2_raw.trim()) {
+                Operand::Constant(imm)
+            } else {
+                lookup_or_symbol(
+                    func,
+                    src2_raw
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(src2_raw)
+                        .trim(),
+                    block,
+                )
+            };
+            let masked = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::And,
+                    lhs: amount,
+                    rhs: Operand::Constant(63),
+                },
+                addr,
+            );
+            let complement = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Sub,
+                    lhs: Operand::Constant(64),
+                    rhs: Operand::Value(masked),
+                },
+                addr,
+            );
+            let inverse = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::And,
+                    lhs: Operand::Value(complement),
+                    rhs: Operand::Constant(63),
+                },
+                addr,
+            );
+            let right = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Shr,
+                    lhs: value.clone(),
+                    rhs: Operand::Value(masked),
+                },
+                addr,
+            );
+            let left = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Shl,
+                    lhs: value,
+                    rhs: Operand::Value(inverse),
+                },
+                addr,
+            );
+            let rotated = func.push_inst(
+                block,
+                SsaOp::BinOp {
+                    kind: BinOpKind::Or,
+                    lhs: Operand::Value(right),
+                    rhs: Operand::Value(left),
+                },
+                addr,
+            );
+            func.define(
+                dst,
+                block,
+                SsaOp::Copy {
+                    src: Operand::Value(rotated),
+                },
+                addr,
+            );
+        }
 
         // cmp / cmn — capture operands for later condition-code materialization.
         "cmp" | "cmn" => {

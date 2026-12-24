@@ -344,34 +344,53 @@ impl RawMachine {
         let first = text.split_whitespace().next().unwrap_or("");
         if matches!(
             first,
-            "str" | "ldr" | "strb" | "strh" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw"
+            "str"
+                | "ldr"
+                | "strb"
+                | "strh"
+                | "ldrb"
+                | "ldrh"
+                | "ldrsb"
+                | "ldrsh"
+                | "ldrsw"
+                | "stur"
+                | "sturb"
+                | "sturh"
+                | "ldur"
+                | "ldurb"
+                | "ldurh"
+                | "ldursw"
         ) {
             let rest = text[first.len()..].trim();
             let (reg, mem) = rest
                 .split_once(',')
                 .with_context(|| format!("arm64 {first} missing operands"))?;
             let reg = reg.trim();
-            let (base, offset) = parse_arm64_memory_operand(mem)?;
-            let address = (self.get(&base)? as u64).wrapping_add(offset as u64);
-            if matches!(first, "str" | "strb" | "strh") {
+            let (base, offset, delta) = parse_arm64_memory_operand(mem)?;
+            let base_value = self.get(&base)?;
+            let address = (base_value as u64).wrapping_add(offset as u64);
+            if matches!(first, "str" | "strb" | "strh" | "stur" | "sturb" | "sturh") {
                 let value = self.get(reg)?;
                 let stored = match first {
-                    "strb" => value & 0xff,
-                    "strh" => value & 0xffff,
+                    "strb" | "sturb" => value & 0xff,
+                    "strh" | "sturh" => value & 0xffff,
                     _ => value,
                 };
                 self.store_memory(address, stored);
             } else {
                 let raw = self.load_memory(address);
                 let value = match first {
-                    "ldrb" => raw & 0xff,
-                    "ldrh" => raw & 0xffff,
+                    "ldrb" | "ldurb" => raw & 0xff,
+                    "ldrh" | "ldurh" => raw & 0xffff,
                     "ldrsb" => (raw as i8) as i64,
                     "ldrsh" => (raw as i16) as i64,
-                    "ldrsw" => (raw as i32) as i64,
+                    "ldrsw" | "ldursw" => (raw as i32) as i64,
                     _ => raw,
                 };
                 self.set(reg, value);
+            }
+            if delta != 0 {
+                self.set(&base, base_value.wrapping_add(delta));
             }
             return Ok(());
         }
@@ -427,7 +446,7 @@ impl RawMachine {
                 self.set(dst, value);
             }
             "add" | "sub" | "adds" | "subs" | "mul" | "sdiv" | "udiv" | "and" | "ands" | "orr"
-            | "eor" | "lsl" | "lsr" | "asr" => {
+            | "eor" | "lsl" | "lsr" | "asr" | "ror" => {
                 if args.len() < 3 {
                     bail!(
                         "arm64 {} at {:#x} requires 3 operands",
@@ -488,6 +507,7 @@ impl RawMachine {
                     "lsl" => ((lhs as u64) << (rhs as u32 & 63)) as i64,
                     "lsr" => ((lhs as u64) >> (rhs as u32 & 63)) as i64,
                     "asr" => lhs >> (rhs as u32 & 63),
+                    "ror" => ((lhs as u64).rotate_right(rhs as u32 & 63)) as i64,
                     _ => unreachable!(),
                 };
                 self.set(dst, value);
@@ -507,6 +527,52 @@ impl RawMachine {
                 let product = left.wrapping_mul(right);
                 let value = addend.wrapping_add(product);
                 self.set(dst, value);
+            }
+            "movk" => {
+                if args.len() < 2 {
+                    bail!("arm64 movk at {:#x} requires operands", instruction.address);
+                }
+                let dst = &args[0];
+                let imm = parse_immediate(&args[1]).unwrap_or(0) as u64 & 0xffff;
+                let mut shift = 0u32;
+                if args.len() >= 5 && args[3] == "lsl" {
+                    shift = parse_immediate(&args[4]).unwrap_or(0) as u32;
+                }
+                let base = self.get(dst).unwrap_or(0) as u64;
+                let mask = if shift >= 64 {
+                    0u64
+                } else {
+                    !(0xffffu64 << shift)
+                };
+                let next = (base & mask) | (imm << shift.min(63));
+                self.set(dst, next as i64);
+            }
+            "adrp" => {
+                let dst = args.first().context("adrp missing dst")?;
+                let rest = text[first.len()..].trim();
+                let imm = if let Some(index) = rest.find("$+") {
+                    parse_immediate(
+                        rest[index + 2..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(','),
+                    )
+                    .unwrap_or(0)
+                } else if let Some(index) = rest.find("$-") {
+                    -parse_immediate(
+                        rest[index + 2..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(','),
+                    )
+                    .unwrap_or(0)
+                } else {
+                    parse_immediate(&args[1]).unwrap_or(0)
+                };
+                let page = (instruction.address & !0xfff).wrapping_add(imm as u64) & !0xfff;
+                self.set(dst, page as i64);
             }
             "neg" => {
                 let dst = args.first().context("neg missing dst")?;
@@ -1014,9 +1080,13 @@ fn sign_extend_width(value: i64, width: u32) -> i64 {
     }
 }
 
-fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
+fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64, i64)> {
     let trimmed = mem.trim();
-    let inner = trimmed
+    let end = trimmed
+        .rfind(']')
+        .with_context(|| format!("invalid arm64 memory operand: {mem}"))?;
+    let pre = trimmed[end..].starts_with("]!");
+    let inner = trimmed[..=end]
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .with_context(|| format!("invalid arm64 memory operand: {mem}"))?;
@@ -1031,7 +1101,15 @@ fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
         Some(raw) => parse_immediate(raw).context("invalid arm64 memory offset")?,
         None => 0,
     };
-    Ok((base, offset))
+    let trailing = trimmed[end + 1..].trim();
+    let delta = if pre {
+        offset
+    } else if let Some(rest) = trailing.strip_prefix(',') {
+        parse_immediate(rest.trim()).context("invalid arm64 writeback offset")?
+    } else {
+        0
+    };
+    Ok((base, offset, delta))
 }
 
 fn parse_arm64_pair_mem(mem: &str) -> (Option<String>, i64, bool) {
@@ -1136,6 +1214,9 @@ fn parse_immediate(value: &str) -> Option<i64> {
                     value
                 }
             });
+    }
+    if let Some(hex) = cleaned.strip_prefix("-0x") {
+        return i64::from_str_radix(hex, 16).ok().map(|value| -value);
     }
     cleaned.parse::<i64>().ok()
 }
@@ -1780,6 +1861,33 @@ mod tests {
             expected: Some(46),
         }];
         let result = verify_function(Architecture::Arm64, &madd, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_rotate_right() {
+        let immediate = function(
+            "arm_ror_imm",
+            &["ror x0, x0, #4", "ret"],
+            vec![variable("a", "x0")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![0x0123_4567_89ab_cdef],
+            expected: Some(0xf012_3456_789a_bcdeu64 as i64),
+        }];
+        let result = verify_function(Architecture::Arm64, &immediate, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+
+        let register = function(
+            "arm_ror_reg",
+            &["ror x0, x0, x1", "ret"],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![0x0123_4567_89ab_cdef, 4],
+            expected: Some(0xf012_3456_789a_bcdeu64 as i64),
+        }];
+        let result = verify_function(Architecture::Arm64, &register, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
