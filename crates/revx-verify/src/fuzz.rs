@@ -4,6 +4,7 @@ use revx_core::{
     VariableRole, VariableStorage,
 };
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +35,8 @@ pub struct FuzzFailure {
     pub blocks: Vec<Vec<String>>,
     #[serde(default)]
     pub references: Vec<Reference>,
+    #[serde(default)]
+    pub function: Option<Function>,
     #[serde(default)]
     pub minimized_args: Option<Vec<i64>>,
     pub mismatches: Vec<VerificationMismatch>,
@@ -470,6 +473,7 @@ fn failure_record(
             })
             .collect(),
         references: references.to_vec(),
+        function: Some(function.clone()),
         minimized_args: None,
         mismatches,
         reason,
@@ -516,6 +520,133 @@ where
         }
     }
     Some(current)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzFixture {
+    pub architecture: String,
+    pub function: Function,
+    #[serde(default)]
+    pub references: Vec<Reference>,
+    #[serde(default)]
+    pub args: Vec<i64>,
+    pub expected_status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default = "default_fixture_steps")]
+    pub max_steps: usize,
+}
+
+fn default_fixture_steps() -> usize {
+    5_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FixtureReport {
+    pub total: usize,
+    pub matched: usize,
+    pub failed: usize,
+    pub failures: Vec<String>,
+}
+
+pub fn write_fixtures(report: &FuzzReport, directory: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(directory)?;
+    let mut written = 0usize;
+    for failure in &report.failures {
+        let Some(function) = &failure.function else {
+            continue;
+        };
+        let args = failure
+            .minimized_args
+            .clone()
+            .or_else(|| {
+                failure
+                    .mismatches
+                    .first()
+                    .map(|mismatch| mismatch.args.clone())
+            })
+            .unwrap_or_default();
+        let fixture = FuzzFixture {
+            architecture: failure.architecture.clone(),
+            function: function.clone(),
+            references: failure.references.clone(),
+            args,
+            expected_status: "mismatch".to_string(),
+            reason: failure.reason.clone(),
+            max_steps: 5_000,
+        };
+        let name = format!(
+            "mismatch_{}_seed{}_iter{:06}.json",
+            failure.architecture, report.seed, failure.iteration
+        );
+        let path = directory.join(name);
+        let text = serde_json::to_string_pretty(&fixture)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        std::fs::write(path, text)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+pub fn run_fixtures(directory: &Path) -> std::io::Result<FixtureReport> {
+    let mut report = FixtureReport::default();
+    if !directory.exists() {
+        return Ok(report);
+    }
+    let mut paths = std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        report.total += 1;
+        let text = std::fs::read_to_string(&path)?;
+        let fixture: FuzzFixture = serde_json::from_str(&text)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let architecture = match fixture.architecture.as_str() {
+            "arm64" => Architecture::Arm64,
+            "x86_64" => Architecture::X86_64,
+            other => {
+                report.failed += 1;
+                report
+                    .failures
+                    .push(format!("{}: unknown architecture {other}", path.display()));
+                continue;
+            }
+        };
+        let vector = TestVector {
+            args: fixture.args.clone(),
+            expected: None,
+        };
+        let result = verify_function(
+            architecture,
+            &fixture.function,
+            &fixture.references,
+            &[vector],
+            fixture.max_steps,
+        );
+        if result.status == fixture.expected_status {
+            report.matched += 1;
+        } else {
+            report.failed += 1;
+            report.failures.push(format!(
+                "{}: expected {}, got {} ({})",
+                path.display(),
+                fixture.expected_status,
+                result.status,
+                result
+                    .unsupported_reasons
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| fixture.reason.clone())
+            ));
+        }
+    }
+    Ok(report)
 }
 
 fn record_failure(failures: &mut Vec<FuzzFailure>, max_failures: usize, record: FuzzFailure) {
@@ -668,5 +799,83 @@ mod tests {
         assert!(
             minimize_args(&[0, 0, 4], |args| { args.iter().any(|value| *value >= 5) }).is_none()
         );
+    }
+
+    #[test]
+    fn fixture_round_trip_replays_verified_case() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let function = make_function(
+            "fixture_add",
+            vec![
+                (0x1000, "add x0, x0, x1".to_string()),
+                (0x1004, "ret".to_string()),
+            ],
+            vec![argument("a", "x0"), argument("b", "x1")],
+        );
+        let fixture = FuzzFixture {
+            architecture: "arm64".to_string(),
+            function,
+            references: Vec::new(),
+            args: vec![2, 3],
+            expected_status: "verified".to_string(),
+            reason: "fixture".to_string(),
+            max_steps: 256,
+        };
+        let text = serde_json::to_string_pretty(&fixture).expect("fixture json");
+        std::fs::write(directory.path().join("verified_add.json"), text).expect("write fixture");
+        let report = run_fixtures(directory.path()).expect("run fixtures");
+        assert_eq!(report.total, 1);
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.failed, 0);
+    }
+
+    #[test]
+    fn write_fixtures_emits_mismatch_records() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let function = make_function(
+            "fixture_mismatch",
+            vec![
+                (0x1000, "add x0, x0, x1".to_string()),
+                (0x1004, "ret".to_string()),
+            ],
+            vec![argument("a", "x0"), argument("b", "x1")],
+        );
+        let failure = FuzzFailure {
+            architecture: "arm64".to_string(),
+            iteration: 9,
+            instructions: vec!["add x0, x0, x1".to_string(), "ret".to_string()],
+            blocks: vec![vec!["add x0, x0, x1".to_string(), "ret".to_string()]],
+            references: Vec::new(),
+            function: Some(function),
+            minimized_args: Some(vec![1, 2]),
+            mismatches: Vec::new(),
+            reason: "synthetic".to_string(),
+        };
+        let report = FuzzReport {
+            seed: 77,
+            iterations_per_arch: 1,
+            generated: 1,
+            verified: 0,
+            mismatches: 1,
+            unsupported: 0,
+            stats: std::collections::BTreeMap::new(),
+            failures: vec![failure],
+            unsupported_examples: Vec::new(),
+        };
+        let written = write_fixtures(&report, directory.path()).expect("write fixtures");
+        assert_eq!(written, 1);
+        let mut entries = std::fs::read_dir(directory.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        assert_eq!(entries.len(), 1);
+        let fixture: FuzzFixture = serde_json::from_str(
+            &std::fs::read_to_string(entries[0].path()).expect("read fixture"),
+        )
+        .expect("parse fixture");
+        assert_eq!(fixture.expected_status, "mismatch");
+        assert_eq!(fixture.args, vec![1, 2]);
+        assert_eq!(fixture.function.name, "fixture_mismatch");
     }
 }

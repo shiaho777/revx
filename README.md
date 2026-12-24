@@ -69,6 +69,8 @@ Agent toolchain benchmark: `scripts/revx-bench.sh` runs the hermetic `revx-bench
 
 Decompiler fuzzing: `scripts/revx-fuzz.sh` runs the deterministic differential fuzzer against ARM64 multi-block and x86_64 single-block integer functions. It generates pseudo-random instruction streams, including ARM64 `cmp` plus `csel`/`csinc`/`csinv`/`csneg`/`cinc`/`cneg` with signed condition codes, stack-relative `ldr`/`str` accesses, if/else diamonds with join phis, and bounded counted loops with loop-carried phis. Each case executes through both the raw instruction interpreter and the lifted SSA interpreter; mismatch records include instruction blocks, branch references, and minimized counterexample arguments. The runner accepts `ITERATIONS` and `SEED` environment variables and exits nonzero when a mismatch is found. Current coverage excludes calls, indirect control flow, and unbounded or data-dependent loop induction; unsigned/overflow ARM64 condition codes such as `hi`, `ls`, `cs`, `cc`, `mi`, and `vs` are currently reported unsupported rather than silently miscompiled.
 
+Fuzz regression fixtures: `cargo run -p revx-verify --bin revx-fuzz -- --iterations N --emit-fixtures crates/revx-verify/tests/fixtures` writes one JSON fixture per mismatch with the full function, references, minimized args, and expected status. `scripts/revx-fuzz-regress.sh` replays every fixture in that directory and exits nonzero if any expected mismatch no longer reproduces or any expected verified case regresses.
+
 ## Commands
 
 The public command surface is constrained to the v1 plan:

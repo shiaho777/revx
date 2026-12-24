@@ -11,3 +11,6 @@ serde.workspace = true
 serde_json.workspace = true
 revx-core = { path = "../revx-core" }
 revx-analysis = { path = "../revx-analysis" }
+
+[dev-dependencies]
+tempfile.workspace = true

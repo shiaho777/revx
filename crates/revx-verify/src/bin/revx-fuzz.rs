@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use revx_verify::fuzz::{FuzzConfig, run_campaign};
+use revx_verify::fuzz::{FuzzConfig, run_campaign, run_fixtures, write_fixtures};
 use std::path::PathBuf;
 
 fn main() {
@@ -12,6 +12,8 @@ fn main() {
 fn run() -> Result<()> {
     let mut config = FuzzConfig::default();
     let mut out: Option<PathBuf> = None;
+    let mut emit_fixtures: Option<PathBuf> = None;
+    let mut replay_fixtures: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,14 +50,43 @@ fn run() -> Result<()> {
                     args.next().context("--out requires a file path")?,
                 ));
             }
+            "--emit-fixtures" => {
+                emit_fixtures = Some(PathBuf::from(
+                    args.next()
+                        .context("--emit-fixtures requires a directory path")?,
+                ));
+            }
+            "--fixtures" => {
+                replay_fixtures = Some(PathBuf::from(
+                    args.next()
+                        .context("--fixtures requires a directory path")?,
+                ));
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: revx-fuzz [--iterations N] [--seed N] [--max-failures N] [--max-steps N] [--out report.json]"
+                    "usage: revx-fuzz [--iterations N] [--seed N] [--max-failures N] [--max-steps N] [--out report.json] [--emit-fixtures DIR] [--fixtures DIR]"
                 );
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument: {other}"),
         }
+    }
+    if let Some(directory) = replay_fixtures {
+        let fixture_report = run_fixtures(&directory)?;
+        println!(
+            "revx-fuzz fixtures dir={} total={} matched={} failed={}",
+            directory.display(),
+            fixture_report.total,
+            fixture_report.matched,
+            fixture_report.failed
+        );
+        for failure in &fixture_report.failures {
+            println!("fixture failure: {failure}");
+        }
+        if fixture_report.failed > 0 {
+            std::process::exit(2);
+        }
+        return Ok(());
     }
     let report = run_campaign(&config);
     println!(
@@ -92,6 +123,11 @@ fn run() -> Result<()> {
     if let Some(path) = out {
         std::fs::write(&path, &json).with_context(|| format!("write {}", path.display()))?;
         eprintln!("wrote {}", path.display());
+    }
+    if let Some(directory) = emit_fixtures {
+        let written = write_fixtures(&report, &directory)
+            .with_context(|| format!("write fixtures to {}", directory.display()))?;
+        println!("fixtures written={} dir={}", written, directory.display());
     }
     if report.mismatches > 0 {
         std::process::exit(2);
