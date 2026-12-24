@@ -96,10 +96,19 @@ impl RawMachine {
                 regs.insert("lr".to_string(), 0);
                 regs.insert("xzr".to_string(), 0);
                 regs.insert("wzr".to_string(), 0);
+                for index in 0..=28 {
+                    regs.entry(format!("x{index}")).or_insert(0);
+                }
             }
             Architecture::X86_64 => {
                 regs.insert("rsp".to_string(), STACK_BASE as i64);
                 regs.insert("rbp".to_string(), 0);
+                for register in [
+                    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+                    "r13", "r14", "r15",
+                ] {
+                    regs.entry(register.to_string()).or_insert(0);
+                }
             }
             _ => {}
         }
@@ -383,9 +392,13 @@ impl RawMachine {
                 .split_once(',')
                 .with_context(|| format!("arm64 {first} missing operands"))?;
             let reg = reg.trim();
-            let (base, offset, delta) = parse_arm64_memory_operand(mem)?;
+            let (base, offset, index, delta) = parse_arm64_memory_operand(mem)?;
             let base_value = self.get(&base)?;
-            let address = (base_value as u64).wrapping_add(offset as u64);
+            let mut address = (base_value as u64).wrapping_add(offset as u64);
+            if let Some((index_register, shift)) = index {
+                let index_value = self.get(&index_register)? as u64;
+                address = address.wrapping_add(index_value.wrapping_shl(shift));
+            }
             if matches!(first, "str" | "strb" | "strh" | "stur" | "sturb" | "sturh") {
                 let value = self.get(reg)?;
                 let stored = match first {
@@ -1117,7 +1130,9 @@ fn sign_extend_width(value: i64, width: u32) -> i64 {
     }
 }
 
-fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64, i64)> {
+type Arm64MemoryOperand = (String, i64, Option<(String, u32)>, i64);
+
+fn parse_arm64_memory_operand(mem: &str) -> Result<Arm64MemoryOperand> {
     let trimmed = mem.trim();
     let end = trimmed
         .rfind(']')
@@ -1134,10 +1149,27 @@ fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64, i64)> {
         .filter(|value| !value.is_empty())
         .context("arm64 memory operand missing base register")?
         .to_string();
-    let offset = match parts.next() {
-        Some(raw) => parse_immediate(raw).context("invalid arm64 memory offset")?,
-        None => 0,
-    };
+    let mut offset = 0i64;
+    let mut index = None;
+    if let Some(second) = parts
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some(value) = parse_immediate(second) {
+            offset = value;
+        } else {
+            let mut shift = 0u32;
+            if let Some(third) = parts.next().map(str::trim) {
+                let mut tokens = third.split_whitespace();
+                if tokens.next() == Some("lsl") {
+                    let amount = tokens.next().unwrap_or("");
+                    shift = parse_immediate(amount).unwrap_or(0) as u32 & 63;
+                }
+            }
+            index = Some((second.to_string(), shift));
+        }
+    }
     let trailing = trimmed[end + 1..].trim();
     let delta = if pre {
         offset
@@ -1146,7 +1178,7 @@ fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64, i64)> {
     } else {
         0
     };
-    Ok((base, offset, delta))
+    Ok((base, offset, index, delta))
 }
 
 fn parse_arm64_pair_mem(mem: &str) -> (Option<String>, i64, bool) {
@@ -1571,6 +1603,17 @@ pub fn verify_function(
             .push("function has no decoded instructions".to_string());
         return result;
     }
+    if function.blocks.iter().any(|block| {
+        block
+            .instructions
+            .iter()
+            .any(|instruction| instruction.text.trim_start().starts_with("adrp "))
+    }) {
+        result
+            .unsupported_reasons
+            .push("adrp data address requires image-backed memory".to_string());
+        return result;
+    }
     let ssa = match architecture {
         Architecture::Arm64 => lift_arm64_to_ssa(&function.blocks, references, &function.arguments),
         Architecture::X86_64 => lift_x64_to_ssa(&function.blocks, references, &function.arguments),
@@ -1673,10 +1716,19 @@ fn build_ssa_symbols(
             symbols.insert("x30".to_string(), 0);
             symbols.insert("xzr".to_string(), 0);
             symbols.insert("wzr".to_string(), 0);
+            for index in 0..=28 {
+                symbols.entry(format!("x{index}")).or_insert(0);
+            }
         }
         Architecture::X86_64 => {
             symbols.insert("rsp".to_string(), STACK_BASE as i64);
             symbols.insert("rbp".to_string(), 0);
+            for register in [
+                "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+                "r14", "r15",
+            ] {
+                symbols.entry(register.to_string()).or_insert(0);
+            }
         }
         _ => {}
     }

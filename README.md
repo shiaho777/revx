@@ -196,7 +196,7 @@ They must print one JSON object to stdout. Configure them with `REVX_GHIDRA_ADAP
 Semantic verification MCP tool:
 
 - `verify_function` - differentially executes an integer function through two independent paths: a raw instruction interpreter and ReVX's lifted SSA interpreter
-- supported subset for v1: ARM64 multi-block CFG with `b`/`cbz`/`cbnz`/`b.cond`, counted loops and loop-carried phis, stack-relative `ldr`/`str`, signed condition codes, and join phis; x86_64 single-block integer/stack subset; no calls or indirect control flow
+- supported subset for v1: ARM64 multi-block CFG with `b`/`cbz`/`cbnz`/`tbz`/`tbnz`/`b.cond`, counted and self-loops with phis, stack/byte/halfword/word load-store, `sdiv`/`madd`/`msub`/`ror`/`movk`, signed and unsigned condition codes; x86_64 stack frames, indexed memory, width registers, branches, `cmov`, `rol/ror`, `cqo`, `idiv`; `bl`/`call` and `adrp` image-backed data addressing remain unsupported
 - default vectors cover zero, one, small positive pairs, negative values, and a full-range boundary; callers can supply `vectors: [{args, expected}]` to add an oracle
 - status is `verified`, `mismatch`, or `unsupported`
 - verified and mismatch runs are persisted as evidence with provenance source `differential_ir_verification`; mismatches use kind `verification_contradiction`

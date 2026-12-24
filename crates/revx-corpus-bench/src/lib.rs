@@ -69,6 +69,8 @@ pub struct CorpusCaseReport {
     pub verify_ms: u128,
     pub function_count: usize,
     pub analyzed_functions: usize,
+    #[serde(default)]
+    pub padding_functions: usize,
     pub verified: usize,
     pub mismatch: usize,
     pub unsupported: usize,
@@ -79,6 +81,8 @@ pub struct CorpusCaseReport {
     pub mismatch_functions: Vec<String>,
     #[serde(default)]
     pub mismatch_details: Vec<MismatchDetail>,
+    #[serde(default)]
+    pub unsupported_details: Vec<UnsupportedDetail>,
     pub unsupported_reasons: BTreeMap<String, usize>,
     #[serde(default)]
     pub external: Option<ExternalReport>,
@@ -96,6 +100,14 @@ pub struct MismatchDetail {
     pub address: u64,
     pub blocks: Vec<Vec<String>>,
     pub mismatches: Vec<VerificationMismatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsupportedDetail {
+    pub function: String,
+    pub address: u64,
+    pub blocks: Vec<Vec<String>>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -125,6 +137,8 @@ pub struct CorpusSummary {
     pub total_verify_ms: u128,
     pub total_functions: usize,
     pub analyzed_functions: usize,
+    #[serde(default)]
+    pub padding_functions: usize,
     pub verified: usize,
     pub mismatch: usize,
     pub unsupported: usize,
@@ -441,13 +455,24 @@ fn analyze_binary(
     let mut verified_functions = Vec::new();
     let mut mismatch_functions = Vec::new();
     let mut mismatch_details = Vec::new();
+    let mut unsupported_details = Vec::new();
     let mut unsupported_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut verify_ms = 0u128;
     let mut analyzed_functions = 0usize;
+    let mut padding_functions = 0usize;
     let mut native_oracle_vectors = 0usize;
     let mut oracle_verified = 0usize;
     let mut oracle_mismatch = 0usize;
     for function in functions.iter().take(limit) {
+        if function.blocks.iter().all(|block| {
+            block.instructions.iter().all(|instruction| {
+                let text = instruction.text.trim();
+                text.starts_with("nop") || text == "xchg ax,ax" || text == "endbr64"
+            })
+        }) {
+            padding_functions += 1;
+            continue;
+        }
         analyzed_functions += 1;
         let started = Instant::now();
         let expected_vectors = oracle_vectors
@@ -518,6 +543,28 @@ fn analyze_binary(
                     .cloned()
                     .unwrap_or_else(|| "unspecified".to_string());
                 *unsupported_reasons.entry(reason).or_insert(0) += 1;
+                if unsupported_details.len() < 16 {
+                    unsupported_details.push(UnsupportedDetail {
+                        function: function.name.clone(),
+                        address: function.address,
+                        blocks: function
+                            .blocks
+                            .iter()
+                            .map(|block| {
+                                block
+                                    .instructions
+                                    .iter()
+                                    .map(|instruction| instruction.text.to_string())
+                                    .collect()
+                            })
+                            .collect(),
+                        reason: result
+                            .unsupported_reasons
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "unspecified".to_string()),
+                    });
+                }
             }
         }
     }
@@ -534,6 +581,7 @@ fn analyze_binary(
         verify_ms,
         function_count: summary.function_count,
         analyzed_functions,
+        padding_functions,
         verified,
         mismatch,
         unsupported,
@@ -543,6 +591,7 @@ fn analyze_binary(
         verified_functions,
         mismatch_functions,
         mismatch_details,
+        unsupported_details,
         unsupported_reasons,
         external: Some(external),
         native_oracle_vectors,
@@ -571,6 +620,7 @@ fn failed_case(
         verify_ms: 0,
         function_count: 0,
         analyzed_functions: 0,
+        padding_functions: 0,
         verified: 0,
         mismatch: 0,
         unsupported: 0,
@@ -580,6 +630,7 @@ fn failed_case(
         verified_functions: Vec::new(),
         mismatch_functions: Vec::new(),
         mismatch_details: Vec::new(),
+        unsupported_details: Vec::new(),
         unsupported_reasons: BTreeMap::new(),
         external: None,
         native_oracle_vectors: 0,
@@ -695,6 +746,7 @@ fn summarize(cases: &[CorpusCaseReport]) -> CorpusSummary {
     let total_verify_ms = cases.iter().map(|case| case.verify_ms).sum();
     let total_functions = cases.iter().map(|case| case.function_count).sum();
     let analyzed_functions: usize = cases.iter().map(|case| case.analyzed_functions).sum();
+    let padding_functions: usize = cases.iter().map(|case| case.padding_functions).sum();
     let verified: usize = cases.iter().map(|case| case.verified).sum();
     let mismatch: usize = cases.iter().map(|case| case.mismatch).sum();
     let unsupported: usize = cases.iter().map(|case| case.unsupported).sum();
@@ -745,6 +797,7 @@ fn summarize(cases: &[CorpusCaseReport]) -> CorpusSummary {
         total_verify_ms,
         total_functions,
         analyzed_functions,
+        padding_functions,
         verified,
         mismatch,
         unsupported,
@@ -782,6 +835,10 @@ pub fn markdown_summary(report: &CorpusReport) -> String {
     lines.push(format!(
         "- functions: {} total, {} analyzed",
         report.summary.total_functions, report.summary.analyzed_functions
+    ));
+    lines.push(format!(
+        "- padding/skipped functions: {}",
+        report.summary.padding_functions
     ));
     lines.push(format!(
         "- verified: {} ({:.2}%)",
