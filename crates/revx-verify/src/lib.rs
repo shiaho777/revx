@@ -113,13 +113,24 @@ impl RawMachine {
     }
 
     fn get(&self, register: &str) -> Result<i64> {
-        let canonical = normalize_raw_register(register);
+        let canonical = match self.arch {
+            Architecture::X86_64 => normalize_x64_register(register),
+            _ => normalize_raw_register(register),
+        };
         let value = self
             .regs
             .get(&canonical)
             .copied()
             .with_context(|| format!("uninitialized register {canonical}"))?;
-        if is_w_register(register) {
+        if self.arch == Architecture::X86_64 {
+            let width = x64_register_width(register).unwrap_or(64);
+            Ok(match width {
+                8 => value & 0xff,
+                16 => value & 0xffff,
+                32 => value as u32 as i64,
+                _ => value,
+            })
+        } else if is_w_register(register) {
             Ok(value as u32 as i64)
         } else {
             Ok(value)
@@ -127,7 +138,22 @@ impl RawMachine {
     }
 
     fn set(&mut self, register: &str, value: i64) {
-        let canonical = normalize_raw_register(register);
+        let canonical = match self.arch {
+            Architecture::X86_64 => normalize_x64_register(register),
+            _ => normalize_raw_register(register),
+        };
+        if self.arch == Architecture::X86_64 {
+            let width = x64_register_width(register).unwrap_or(64);
+            let old = self.regs.get(&canonical).copied().unwrap_or(0);
+            let stored = match width {
+                8 => (old & !0xff) | (value & 0xff),
+                16 => (old & !0xffff) | (value & 0xffff),
+                32 => value as u32 as i64,
+                _ => value,
+            };
+            self.regs.insert(canonical, stored);
+            return;
+        }
         let value = if is_w_register(register) {
             value as u32 as i64
         } else {
@@ -516,6 +542,25 @@ impl RawMachine {
                 let value = self.read_x64_operand(src)?;
                 self.write_x64_operand(dst, value)?;
             }
+            "movzx" | "movsx" | "movsxd" => {
+                let dst = args.first().context("movzx/movsx missing dst")?;
+                let src = args.get(1).context("movzx/movsx missing src")?;
+                let width = x64_operand_width(src);
+                let raw = self.read_x64_operand(src)?;
+                let value = if opcode == "movzx" {
+                    mask_width(raw, width)
+                } else {
+                    sign_extend_width(raw, width)
+                };
+                self.write_x64_operand(dst, value)?;
+            }
+            "neg" => {
+                let dst = args.first().context("neg missing dst")?;
+                let old = self.read_x64_operand(dst)?;
+                let value = old.wrapping_neg();
+                self.set_flags_sub(0, old);
+                self.write_x64_operand(dst, value)?;
+            }
             "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "sar" | "shr" | "cmp"
             | "test" => {
                 if args.len() < 2 {
@@ -711,6 +756,105 @@ fn is_w_register(register: &str) -> bool {
     lower.strip_prefix('w').is_some_and(|rest| {
         !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit())
     })
+}
+
+fn normalize_x64_register(register: &str) -> String {
+    let lower = register
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_start_matches('%')
+        .to_ascii_lowercase();
+    match lower.as_str() {
+        "al" | "ah" | "ax" | "eax" => return "rax".to_string(),
+        "bl" | "bh" | "bx" | "ebx" => return "rbx".to_string(),
+        "cl" | "ch" | "cx" | "ecx" => return "rcx".to_string(),
+        "dl" | "dh" | "dx" | "edx" => return "rdx".to_string(),
+        "sil" | "si" | "esi" => return "rsi".to_string(),
+        "dil" | "di" | "edi" => return "rdi".to_string(),
+        "bpl" | "bp" | "ebp" => return "rbp".to_string(),
+        "spl" | "sp" | "esp" => return "rsp".to_string(),
+        _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix('r')
+        && rest.len() >= 2
+        && let (digits, suffix) = rest.split_at(rest.len() - 1)
+        && !digits.is_empty()
+        && digits.chars().all(|character| character.is_ascii_digit())
+        && matches!(suffix, "b" | "w" | "d")
+    {
+        return format!("r{digits}");
+    }
+    lower
+}
+
+fn x64_register_width(register: &str) -> Option<u32> {
+    let lower = register
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_start_matches('%')
+        .to_ascii_lowercase();
+    match lower.as_str() {
+        "al" | "ah" | "bl" | "bh" | "cl" | "ch" | "dl" | "dh" | "sil" | "dil" | "bpl" | "spl" => {
+            return Some(8);
+        }
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" => return Some(16),
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => return Some(32),
+        _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix('r')
+        && rest.len() >= 2
+        && let Some(suffix) = rest.chars().last()
+    {
+        let digits = &rest[..rest.len() - 1];
+        if digits.chars().all(|character| character.is_ascii_digit()) {
+            return match suffix {
+                'b' => Some(8),
+                'w' => Some(16),
+                'd' => Some(32),
+                _ => None,
+            };
+        }
+    }
+    if lower.starts_with('r') {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+fn x64_operand_width(operand: &str) -> u32 {
+    let lower = operand.to_ascii_lowercase();
+    if lower.contains("byte ptr") {
+        8
+    } else if lower.contains("dword ptr") {
+        32
+    } else if lower.contains("qword ptr") {
+        64
+    } else if lower.contains("word ptr") {
+        16
+    } else {
+        x64_register_width(operand).unwrap_or(64)
+    }
+}
+
+fn mask_width(value: i64, width: u32) -> i64 {
+    match width {
+        8 => value & 0xff,
+        16 => value & 0xffff,
+        32 => value as u32 as i64,
+        _ => value,
+    }
+}
+
+fn sign_extend_width(value: i64, width: u32) -> i64 {
+    match width {
+        8 => (value as i8) as i64,
+        16 => (value as i16) as i64,
+        32 => (value as i32) as i64,
+        _ => value,
+    }
 }
 
 fn parse_arm64_memory_operand(mem: &str) -> Result<(String, i64)> {
@@ -1566,6 +1710,48 @@ mod tests {
             },
         ];
         let result = verify_function(Architecture::X86_64, &func, &references, &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_movzx_byte_and_neg() {
+        let movzx = function(
+            "x64_movzx_byte",
+            &["mov [rbp - 8], rdi", "movzx rax, byte ptr [rbp - 8]", "ret"],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![300],
+            expected: Some(44),
+        }];
+        let result = verify_function(Architecture::X86_64, &movzx, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+
+        let neg = function(
+            "x64_neg",
+            &["mov rax, rdi", "neg rax", "ret"],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![7],
+            expected: Some(-7),
+        }];
+        let result = verify_function(Architecture::X86_64, &neg, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_x64_movsx_byte_into_rax() {
+        let func = function(
+            "x64_movsx_byte",
+            &["mov [rbp - 8], rdi", "movsx rax, byte ptr [rbp - 8]", "ret"],
+            vec![variable("a", "rdi")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![200],
+            expected: Some(-56),
+        }];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 

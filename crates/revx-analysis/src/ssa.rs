@@ -4683,7 +4683,55 @@ fn lift_x64_instruction(
                 } else {
                     lookup_or_symbol(func, &src, block)
                 };
-                if opcode == "lea" {
+                if matches!(opcode, "movzx" | "movsx" | "movsxd") {
+                    let width = x64_source_width(&src);
+                    let mut value = if src.contains('[') {
+                        let load = func.push_inst(block, SsaOp::Load { addr: operand }, addr);
+                        Operand::Value(load)
+                    } else {
+                        operand
+                    };
+                    if opcode == "movzx" && width < 64 {
+                        let mask = match width {
+                            8 => 0xffi64,
+                            16 => 0xffff,
+                            32 => 0xffff_ffff,
+                            _ => -1,
+                        };
+                        let masked = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::And,
+                                lhs: value,
+                                rhs: Operand::Constant(mask),
+                            },
+                            addr,
+                        );
+                        value = Operand::Value(masked);
+                    } else if opcode != "movzx" && width < 64 {
+                        let shift = 64 - width;
+                        let left = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Shl,
+                                lhs: value,
+                                rhs: Operand::Constant(shift as i64),
+                            },
+                            addr,
+                        );
+                        let right = func.push_inst(
+                            block,
+                            SsaOp::BinOp {
+                                kind: BinOpKind::Sar,
+                                lhs: Operand::Value(left),
+                                rhs: Operand::Constant(shift as i64),
+                            },
+                            addr,
+                        );
+                        value = Operand::Value(right);
+                    }
+                    func.define(&dst, block, SsaOp::Copy { src: value }, addr);
+                } else if opcode == "lea" {
                     if src.contains('[') {
                         let (base_name, index_name, scale, off) = parse_x64_lea_terms(&src);
                         let mut value = match base_name {
@@ -4753,6 +4801,18 @@ fn lift_x64_instruction(
         }
         "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "shr" | "sar" => {
             lift_x64_binop(text, x64_binop_kind(opcode), block, func, addr);
+        }
+        "neg" => {
+            if let Some(dst) = extract_x64_dest(text) {
+                let old = lookup_or_symbol(func, &dst, block);
+                let op = SsaOp::BinOp {
+                    kind: BinOpKind::Sub,
+                    lhs: Operand::Constant(0),
+                    rhs: old,
+                };
+                func.define(&dst, block, op.clone(), addr);
+                func.define("__cmp", block, op, addr);
+            }
         }
         "cmp" | "test" => {
             let dst = extract_x64_dest(text).unwrap_or_else(|| "__cmp".to_string());
@@ -5212,6 +5272,29 @@ fn x64_mem_inner(mem: &str) -> &str {
         .map(|index| index + 1)
         .unwrap_or(trimmed.len());
     trimmed[start..end].trim()
+}
+
+fn x64_source_width(src: &str) -> u32 {
+    let lower = src.to_ascii_lowercase();
+    if lower.contains("byte ptr") {
+        return 8;
+    }
+    if lower.contains("dword ptr") {
+        return 32;
+    }
+    if lower.contains("qword ptr") {
+        return 64;
+    }
+    if lower.contains("word ptr") {
+        return 16;
+    }
+    let name = lower.trim_start_matches('%');
+    match name {
+        "al" | "bl" | "cl" | "dl" | "sil" | "dil" | "bpl" | "spl" => 8,
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" => 16,
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => 32,
+        _ => 64,
+    }
 }
 
 fn x64_mem_base(mem: &str) -> String {
