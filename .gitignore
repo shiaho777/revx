@@ -1,5 +1,6 @@
 /target
 /.revx
+/.diag
 *.db
 *.log
 # ghidra vendored build artifacts (sources are committed)

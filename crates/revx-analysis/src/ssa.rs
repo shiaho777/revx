@@ -2311,17 +2311,109 @@ impl Cfg {
         let entry = BlockId(0);
         let mut preds = vec![Vec::new(); n];
         let mut succs = vec![Vec::new(); n];
-        for (from_addr, to_addr) in edges {
+        if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+            eprintln!(
+                "DBG ph fbb-map 348={:?} 34c={:?} 370={:?} 37c={:?} 384={:?}",
+                addr_to_id.get(&0x100000348).map(|b| b.0),
+                addr_to_id.get(&0x10000034c).map(|b| b.0),
+                addr_to_id.get(&0x100000370).map(|b| b.0),
+                addr_to_id.get(&0x10000037c).map(|b| b.0),
+                addr_to_id.get(&0x100000384).map(|b| b.0)
+            );
+        }
+        for (ei, (from_addr, to_addr)) in edges.iter().enumerate() {
             if let (Some(&from), Some(&to)) = (addr_to_id.get(from_addr), addr_to_id.get(to_addr)) {
                 let fi = from.0 as usize;
                 let ti = to.0 as usize;
+                if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 && ei == 9 {
+                    eprintln!(
+                        "DBG ph fbb-ei9 from={from_addr:#x} to={to_addr:#x} fi={fi} ti={ti} p3={:?}",
+                        preds[3].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>()
+                    );
+                }
+                if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+                    eprintln!(
+                        "DBG ph fbb-edge from={from_addr:#x} to={to_addr:#x} fi={fi} ti={ti} p2={:?} p3={:?}",
+                        preds[2].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>(),
+                        preds[3].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>()
+                    );
+                }
                 if !succs[fi].contains(&to) {
                     succs[fi].push(to);
                 }
+                if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 && ti == 2 {
+                    eprintln!(
+                        "DBG ph fbb-check ti2 from={fi} contains={} preds2={:?}",
+                        preds[ti].contains(&from),
+                        preds[ti].iter().map(|b| b.0).collect::<Vec<_>>()
+                    );
+                }
+                if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 && ei == 5 {
+                    eprintln!(
+                        "DBG ph fbb-ei5-ti to={to_addr:#x} to_get={:?} ti={}",
+                        addr_to_id.get(to_addr).map(|b| b.0),
+                        ti
+                    );
+                }
                 if !preds[ti].contains(&from) {
+                    if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 && ei == 5 {
+                        eprintln!("DBG ph fbb-ei5-idx5 ti={} from={}", ti, from.0);
+                    }
                     preds[ti].push(from);
                 }
+            } else if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+                eprintln!(
+                    "DBG ph fbb-unmapped from={from_addr:#x} to={to_addr:#x} frommap={:?} tomap={:?}",
+                    addr_to_id.get(from_addr).map(|b| b.0),
+                    addr_to_id.get(to_addr).map(|b| b.0)
+                );
             }
+        }
+        if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+            eprintln!(
+                "DBG ph rebuild-edges count={} {:?}",
+                edges.len(),
+                edges
+                    .iter()
+                    .map(|(f, t)| (format!("{f:#x}"), format!("{t:#x}")))
+                    .collect::<Vec<_>>()
+            );
+            let mut rebuild = vec![Vec::new(); n];
+            for (ri, (f, t)) in edges.iter().enumerate() {
+                if let (Some(&fb), Some(&tb)) = (addr_to_id.get(f), addr_to_id.get(t)) {
+                    if !rebuild[tb.0 as usize].contains(&fb) {
+                        rebuild[tb.0 as usize].push(fb);
+                    }
+                    eprintln!(
+                        "DBG ph rebuild-ri{ri} to={t:#x} tb={} p2={:?}",
+                        tb.0,
+                        rebuild[2].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>()
+                    );
+                    if *t == 0x10000034c {
+                        eprintln!(
+                            "DBG ph rebuild-edge to34c fb={} tb={} rebuild2={:?} rebuild3={:?}",
+                            fb.0,
+                            tb.0,
+                            rebuild[2].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>(),
+                            rebuild[3].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "DBG ph fbb-rebuild p3={:?} map34c={:?} map37c={:?} map384={:?} edges_len={}",
+                rebuild[3].iter().map(|b: &BlockId| b.0).collect::<Vec<_>>(),
+                addr_to_id.get(&0x10000034c).map(|b| b.0),
+                addr_to_id.get(&0x10000037c).map(|b| b.0),
+                addr_to_id.get(&0x100000384).map(|b| b.0),
+                edges.len()
+            );
+        }
+        if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+            eprintln!(
+                "DBG ph fbb-final19 p2 vals={:?}",
+                preds[2].iter().map(|b| b.0).collect::<Vec<_>>()
+            );
         }
         for i in 0..n.saturating_sub(1) {
             if block_can_fall_through(&blocks[i]) {
@@ -2333,6 +2425,15 @@ impl Cfg {
                     }
                 }
             }
+        }
+        if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+            eprintln!(
+                "DBG ph fbb-final preds2 len={} val={:?} preds3 len={} val={:?}",
+                preds[2].len(),
+                preds[2].iter().map(|b| b.0).collect::<Vec<_>>(),
+                preds[3].len(),
+                preds[3].iter().map(|b| b.0).collect::<Vec<_>>()
+            );
         }
         (
             Cfg {
@@ -2389,6 +2490,15 @@ impl DominatorTree {
 
     pub fn compute(cfg: &Cfg) -> Self {
         let n = cfg.blocks.len();
+        if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 {
+            eprintln!(
+                "DBG ph compute-entry preds2 len={} cap={} ptr={:p} val={:?}",
+                cfg.preds[2].len(),
+                cfg.preds[2].capacity(),
+                cfg.preds[2].as_ptr(),
+                cfg.preds[2].iter().map(|b| b.0).collect::<Vec<_>>()
+            );
+        }
         let mut visited = vec![false; n];
         let mut order = Vec::with_capacity(n);
         Self::post_order_visit(cfg, cfg.entry, &mut visited, &mut order);
@@ -2420,6 +2530,18 @@ impl DominatorTree {
                 }
                 let bi = block.0 as usize;
                 let mut new_idom = None;
+                if std::env::var_os("REVX_DBG_PH").is_some() && n == 10 && bi == 2 {
+                    eprintln!(
+                        "DBG ph domiter blk2 len={} cap={} ptr={:p} val={:?}",
+                        cfg.preds[2].len(),
+                        cfg.preds[2].capacity(),
+                        cfg.preds[2].as_ptr(),
+                        cfg.predecessors(block)
+                            .iter()
+                            .map(|b| b.0)
+                            .collect::<Vec<_>>()
+                    );
+                }
                 for &pred in cfg.predecessors(block) {
                     let pi = pred.0 as usize;
                     if pi < idom.len() && idom[pi].is_some() {
@@ -3188,6 +3310,12 @@ pub fn constant_propagation(func: &mut SsaFunction) {
     if func.values.is_empty() {
         return;
     }
+    if std::env::var_os("REVX_DBG_PH").is_some()
+        && func.cfg.blocks.len() == 10
+        && let Some(v) = func.values.get(10)
+    {
+        eprintln!("DBG ph cp-entry idx10 {:?}", v.op);
+    }
 
     let n = func.values.len();
     let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -3300,7 +3428,21 @@ pub fn constant_propagation(func: &mut SsaFunction) {
     } else {
         func.dom_tree.clone()
     };
+    if std::env::var_os("REVX_DBG_PH").is_some() && func.cfg.blocks.len() == 10 {
+        eprintln!(
+            "DBG ph dom idom={:?} dom(1,2)={} val10block={}",
+            dom.idom.iter().map(|o| o.map(|b| b.0)).collect::<Vec<_>>(),
+            dom.dominates(BlockId(1), BlockId(2)),
+            func.values.get(10).map(|v| v.block.0).unwrap_or(999)
+        );
+    }
     let mut ops: Vec<SsaOp> = func.values.iter().map(|inst| inst.op.clone()).collect();
+    if std::env::var_os("REVX_DBG_PH").is_some()
+        && func.cfg.blocks.len() == 10
+        && let Some(op) = ops.get(10)
+    {
+        eprintln!("DBG ph cp-rewrite idx10 {:?}", op);
+    }
     for (idx, op) in ops.iter_mut().enumerate() {
         let block = func.values[idx].block;
         let local_map: HashMap<SsaValueId, Option<i64>> = const_map
@@ -3313,6 +3455,13 @@ pub fn constant_propagation(func: &mut SsaFunction) {
             .map(|(id, c)| (*id, *c))
             .collect();
         replace_operands_with_constants(op, &local_map);
+        if std::env::var_os("REVX_DBG_PH").is_some() && idx == 10 && func.cfg.blocks.len() == 10 {
+            eprintln!(
+                "DBG ph cp-postreplace idx10 {:?} local_map={:?}",
+                op,
+                local_map.iter().map(|(k, v)| (k.0, *v)).collect::<Vec<_>>()
+            );
+        }
         if let SsaOp::BinOp { kind, lhs, rhs } = op
             && let (Operand::Constant(l), Operand::Constant(r)) = (lhs, rhs)
             && let Some(folded) = eval_binop(*kind, *l, *r)
@@ -3638,6 +3787,13 @@ pub fn lift_arm64_to_ssa(
         }
     }
     let (cfg, block_addr_to_id) = Cfg::from_basic_blocks(blocks, &edges);
+    if std::env::var_os("REVX_DBG_PH").is_some() && blocks.len() == 10 {
+        eprintln!(
+            "DBG ph lift-cfg preds2={:?} preds3={:?}",
+            cfg.preds[2].iter().map(|b| b.0).collect::<Vec<_>>(),
+            cfg.preds[3].iter().map(|b| b.0).collect::<Vec<_>>()
+        );
+    }
     let t1 = if trace {
         Some(std::time::Instant::now())
     } else {
@@ -3702,6 +3858,22 @@ pub fn lift_arm64_to_ssa(
         insert_register_phis(&mut func);
         propagate_join_phis(&mut func);
         rename_loop_carried_operands(&mut func);
+    }
+    if std::env::var_os("REVX_DBG_PH").is_some() && blocks.len() == 10 {
+        eprintln!(
+            "DBG ph post blk3.phis={:?} defs_x8={:?}",
+            func.cfg.blocks[3]
+                .phis
+                .iter()
+                .map(|i| i.0)
+                .collect::<Vec<_>>(),
+            func.block_defs(BlockId(3))
+                .and_then(|m| m.get("x8"))
+                .map(|v| v.0)
+        );
+        if let Some(v) = func.values.get(10) {
+            eprintln!("DBG ph post idx10 {:?}", v.op);
+        }
     }
     let t3 = if trace {
         Some(std::time::Instant::now())
@@ -5115,6 +5287,12 @@ fn lift_arm64_instruction(
         "madd" => {
             lift_arm64_madd(text, block, func, addr);
         }
+        "umull" | "smull" | "umaddl" | "smaddl" | "umsubl" | "smsubl" => {
+            lift_arm64_widen_mul(text, block, func, addr);
+        }
+        "umulh" | "smulh" => {
+            lift_arm64_mul_high(text, block, func, addr);
+        }
         "and" => {
             lift_arm64_binop(text, BinOpKind::And, block, func, addr);
         }
@@ -5932,6 +6110,104 @@ fn lift_arm64_madd(text: &str, block: BlockId, func: &mut SsaFunction, addr: u64
     );
 }
 
+fn lift_arm64_widen_mul(text: &str, block: BlockId, func: &mut SsaFunction, addr: u64) {
+    let Some(dst) = extract_dest_reg_ref(text) else {
+        return;
+    };
+    let Some((_, rest)) = text.split_once(' ') else {
+        return;
+    };
+    let mut parts = rest.split(',').map(str::trim);
+    let _dst_tok = parts.next();
+    let Some(wn) = parts.next() else {
+        return;
+    };
+    let Some(wm) = parts.next() else {
+        return;
+    };
+    let n = lookup_or_symbol(func, wn, block);
+    let m = lookup_or_symbol(func, wm, block);
+    let prod = func.define(
+        "__widen_prod",
+        block,
+        SsaOp::BinOp {
+            kind: BinOpKind::Mul,
+            lhs: n,
+            rhs: m,
+        },
+        addr,
+    );
+    let opcode = text.split_whitespace().next().unwrap_or("");
+    if let Some(wa) = parts.next()
+        && matches!(opcode, "umaddl" | "smaddl" | "umsubl" | "smsubl")
+    {
+        let a = lookup_or_symbol(func, wa, block);
+        let kind = if matches!(opcode, "umsubl" | "smsubl") {
+            BinOpKind::Sub
+        } else {
+            BinOpKind::Add
+        };
+        func.define(
+            dst,
+            block,
+            SsaOp::BinOp {
+                kind,
+                lhs: a,
+                rhs: Operand::Value(prod),
+            },
+            addr,
+        );
+    } else {
+        func.define(
+            dst,
+            block,
+            SsaOp::Copy {
+                src: Operand::Value(prod),
+            },
+            addr,
+        );
+    }
+}
+
+fn lift_arm64_mul_high(text: &str, block: BlockId, func: &mut SsaFunction, addr: u64) {
+    let Some(dst) = extract_dest_reg_ref(text) else {
+        return;
+    };
+    let Some((_, rest)) = text.split_once(' ') else {
+        return;
+    };
+    let mut parts = rest.split(',').map(str::trim);
+    let _dst_tok = parts.next();
+    let Some(xn) = parts.next() else {
+        return;
+    };
+    let Some(xm) = parts.next() else {
+        return;
+    };
+    let n = lookup_or_symbol(func, xn, block);
+    let m = lookup_or_symbol(func, xm, block);
+    let prod = func.define(
+        "__mulh_prod",
+        block,
+        SsaOp::BinOp {
+            kind: BinOpKind::Mul,
+            lhs: n,
+            rhs: m,
+        },
+        addr,
+    );
+    func.define(
+        dst,
+        block,
+        SsaOp::BinOp {
+            kind: BinOpKind::Shr,
+            lhs: Operand::Value(prod),
+            rhs: Operand::Constant(64),
+        },
+        addr,
+    );
+}
+
 fn lift_arm64_flags_op(
     text: &str,
     kind: BinOpKind,
@@ -6349,12 +6625,21 @@ fn insert_register_phis(func: &mut SsaFunction) {
         let is_self_loop = preds.contains(&block);
         let mut regs: Vec<String> = regs.into_iter().collect();
         regs.sort();
+        if std::env::var_os("REVX_DBG_PH").is_some() && block.0 == 3 && func.cfg.blocks.len() == 10
+        {
+            eprintln!(
+                "DBG ph regs blk3={:?} preds={:?}",
+                regs,
+                preds.iter().map(|b| b.0).collect::<Vec<_>>()
+            );
+        }
         for reg in regs {
             if func.block_defs(block).and_then(|m| m.get(&reg)).is_some() && !is_self_loop {
                 continue;
             }
             let mut incoming: Vec<(BlockId, SsaValueId)> = Vec::new();
             let mut unique: Option<SsaValueId> = None;
+            let mut ambiguous = false;
             let mut ok = true;
             for &pred in preds {
                 let d = func
@@ -6375,15 +6660,28 @@ fn insert_register_phis(func: &mut SsaFunction) {
                 };
                 incoming.push((pred, d));
                 match unique {
-                    None => unique = Some(d),
+                    None if !ambiguous => unique = Some(d),
                     Some(u) if u == d => {}
-                    Some(_) => unique = None,
+                    _ => {
+                        unique = None;
+                        ambiguous = true;
+                    }
                 }
+            }
+            if std::env::var_os("REVX_DBG_PH").is_some()
+                && block.0 == 3
+                && func.cfg.blocks.len() == 10
+            {
+                eprintln!(
+                    "DBG ph cand blk3 reg={reg} ok={ok} amb={ambiguous} unique={:?} incoming={:?}",
+                    unique.map(|v| v.0),
+                    incoming.iter().map(|(b, v)| (b.0, v.0)).collect::<Vec<_>>()
+                );
             }
             if !ok || incoming.len() != preds.len() {
                 continue;
             }
-            if let Some(id) = unique {
+            if !ambiguous && let Some(id) = unique {
                 block_defs_mut(&mut func.defs, block).insert(reg, id);
             } else {
                 pending.push((block, reg, incoming));
@@ -6393,6 +6691,14 @@ fn insert_register_phis(func: &mut SsaFunction) {
     let mut loop_var_counter = 0u32;
     for (block, reg, incoming) in pending {
         let is_self_loop = func.cfg.predecessors(block).contains(&block);
+        if std::env::var_os("REVX_DBG_PH").is_some() && block.0 == 3 && func.cfg.blocks.len() == 10
+        {
+            eprintln!(
+                "DBG ph pending blk3 reg={reg} has_def={} self_loop={}",
+                func.block_defs(block).and_then(|m| m.get(&reg)).is_some(),
+                is_self_loop
+            );
+        }
         if func.block_defs(block).and_then(|m| m.get(&reg)).is_some() && !is_self_loop {
             continue;
         }

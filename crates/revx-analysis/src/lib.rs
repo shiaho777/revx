@@ -3445,6 +3445,13 @@ fn split_basic_blocks(
             leaders.push(target);
         }
     }
+    for (index, inst) in instructions.iter().enumerate() {
+        if instruction_ends_basic_block(inst.text.as_ref())
+            && let Some(next) = instructions.get(index + 1)
+        {
+            leaders.push(next.address);
+        }
+    }
     leaders.sort_unstable();
     leaders.dedup();
 
@@ -3474,6 +3481,41 @@ fn split_basic_blocks(
         blocks.push(finalize_basic_block(current_leader, current_block));
     }
     blocks
+}
+
+fn instruction_ends_basic_block(text: &str) -> bool {
+    let opcode = text.split_whitespace().next().unwrap_or("");
+    if opcode.starts_with("b.") {
+        return true;
+    }
+    if opcode == "jmp" || (opcode.starts_with('j') && opcode.len() <= 4) {
+        return true;
+    }
+    matches!(
+        opcode,
+        "b" | "br"
+            | "braa"
+            | "brab"
+            | "ret"
+            | "retaa"
+            | "retab"
+            | "eret"
+            | "drps"
+            | "cbz"
+            | "cbnz"
+            | "tbz"
+            | "tbnz"
+            | "jmp"
+            | "retf"
+            | "ud2"
+            | "int3"
+            | "hlt"
+            | "iret"
+            | "iretd"
+            | "iretq"
+            | "syscall"
+            | "sysenter"
+    )
 }
 
 fn finalize_basic_block(leader: u64, instructions: Vec<Instruction>) -> BasicBlock {
@@ -10732,6 +10774,84 @@ mod tests {
         assert_eq!(blocks[0].instructions.len(), 2);
         assert_eq!(blocks[1].address, 0x1008);
         assert_eq!(blocks[1].instructions.len(), 1);
+    }
+
+    #[test]
+    fn split_basic_blocks_separates_code_after_unconditional_jump() {
+        let instructions = vec![
+            Instruction {
+                address: 0x1000,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("mov x0, x0"),
+            },
+            Instruction {
+                address: 0x1004,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("b $+0x10"),
+            },
+            Instruction {
+                address: 0x1008,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("sub x8, x8, x10"),
+            },
+            Instruction {
+                address: 0x100c,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("add x10, x10, #0x1"),
+            },
+        ];
+        let references = vec![revx_core::Reference {
+            from: 0x1004,
+            to: 0x1014,
+            kind: revx_core::ReferenceKind::Jump,
+        }];
+
+        let blocks = split_basic_blocks(0x1000, instructions, &references);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].address, 0x1000);
+        assert_eq!(blocks[0].instructions.len(), 2);
+        assert_eq!(blocks[1].address, 0x1008);
+        assert_eq!(blocks[1].instructions.len(), 2);
+    }
+
+    #[test]
+    fn split_basic_blocks_separates_fallthrough_after_conditional_branch() {
+        let instructions = vec![
+            Instruction {
+                address: 0x1000,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("cbnz w12, $+0x10"),
+            },
+            Instruction {
+                address: 0x1004,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("add x8, x8, x9"),
+            },
+            Instruction {
+                address: 0x1008,
+                bytes: std::sync::Arc::from("00000000"),
+                text: std::sync::Arc::from("b $-0x8"),
+            },
+        ];
+        let references = vec![
+            revx_core::Reference {
+                from: 0x1000,
+                to: 0x1010,
+                kind: revx_core::ReferenceKind::BranchTrue,
+            },
+            revx_core::Reference {
+                from: 0x1000,
+                to: 0x1004,
+                kind: revx_core::ReferenceKind::BranchFalse,
+            },
+        ];
+
+        let blocks = split_basic_blocks(0x1000, instructions, &references);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].address, 0x1000);
+        assert_eq!(blocks[0].instructions.len(), 1);
+        assert_eq!(blocks[1].address, 0x1004);
+        assert_eq!(blocks[1].instructions.len(), 2);
     }
 
     #[test]
