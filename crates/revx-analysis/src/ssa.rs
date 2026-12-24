@@ -2162,6 +2162,10 @@ pub enum BinOpKind {
     Le,
     Gt,
     Ge,
+    ULt,
+    ULe,
+    UGt,
+    UGe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3286,6 +3290,10 @@ impl SsaFunction {
             BinOpKind::Le => "<=",
             BinOpKind::Gt => ">",
             BinOpKind::Ge => ">=",
+            BinOpKind::ULt => "<",
+            BinOpKind::ULe => "<=",
+            BinOpKind::UGt => ">",
+            BinOpKind::UGe => ">=",
         }
     }
 
@@ -3563,6 +3571,10 @@ fn eval_binop(kind: BinOpKind, l: i64, r: i64) -> Option<i64> {
         BinOpKind::Le => Some((l <= r) as i64),
         BinOpKind::Gt => Some((l > r) as i64),
         BinOpKind::Ge => Some((l >= r) as i64),
+        BinOpKind::ULt => Some(((l as u64) < (r as u64)) as i64),
+        BinOpKind::ULe => Some(((l as u64) <= (r as u64)) as i64),
+        BinOpKind::UGt => Some(((l as u64) > (r as u64)) as i64),
+        BinOpKind::UGe => Some(((l as u64) >= (r as u64)) as i64),
     }
 }
 
@@ -4817,6 +4829,35 @@ fn lift_x64_instruction(
         "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "shr" | "sar" => {
             lift_x64_binop(text, x64_binop_kind(opcode), block, func, addr);
         }
+        op if op.starts_with("cmov") => {
+            if let Some(dst_raw) = extract_x64_dest(text) {
+                let src_raw = extract_x64_src(text).unwrap_or_default();
+                let dst_width = x64_destination_width(&dst_raw);
+                let dst = x64_canonical_register(&dst_raw);
+                let src = x64_operand(&src_raw, func, block);
+                let old = lookup_or_symbol(func, &dst, block);
+                let jcc = format!("j{}", &op[4..]);
+                let cond = materialize_x64_condition(func, block, &jcc, addr);
+                let selected = func.push_inst(
+                    block,
+                    SsaOp::Select {
+                        cond,
+                        true_val: src,
+                        false_val: old,
+                    },
+                    addr,
+                );
+                let value = x64_apply_write_width(
+                    func,
+                    block,
+                    &dst,
+                    dst_width,
+                    Operand::Value(selected),
+                    addr,
+                );
+                func.define(&dst, block, SsaOp::Copy { src: value }, addr);
+            }
+        }
         "neg" => {
             if let Some(dst) = extract_x64_dest(text) {
                 let dst_width = x64_destination_width(&dst);
@@ -5133,6 +5174,12 @@ fn x64_cond_kind(opcode: &str) -> Option<BinOpKind> {
         "jle" | "jng" => Some(BinOpKind::Le),
         "jg" | "jnle" => Some(BinOpKind::Gt),
         "jge" | "jnl" => Some(BinOpKind::Ge),
+        "js" => Some(BinOpKind::Lt),
+        "jns" => Some(BinOpKind::Ge),
+        "jb" | "jnae" | "jc" => Some(BinOpKind::ULt),
+        "jbe" | "jna" => Some(BinOpKind::ULe),
+        "ja" | "jnbe" => Some(BinOpKind::UGt),
+        "jae" | "jnb" | "jnc" => Some(BinOpKind::UGe),
         _ => None,
     }
 }
@@ -8225,6 +8272,10 @@ fn arm64_cond_kind(opcode: &str) -> Option<BinOpKind> {
         "le" => Some(BinOpKind::Le),
         "gt" => Some(BinOpKind::Gt),
         "ge" | "pl" => Some(BinOpKind::Ge),
+        "lo" | "cc" => Some(BinOpKind::ULt),
+        "ls" => Some(BinOpKind::ULe),
+        "hi" => Some(BinOpKind::UGt),
+        "hs" | "cs" => Some(BinOpKind::UGe),
         _ => None,
     }
 }
@@ -16714,6 +16765,10 @@ fn render_named_value_depth_inner(
                 BinOpKind::Le => "<=",
                 BinOpKind::Gt => ">",
                 BinOpKind::Ge => ">=",
+                BinOpKind::ULt => "<",
+                BinOpKind::ULe => "<=",
+                BinOpKind::UGt => ">",
+                BinOpKind::UGe => ">=",
             };
             let l = render_operand_named_depth(func, lhs, symbols, local_symbols, depth + 1);
             let r = render_operand_named_depth(func, rhs, symbols, local_symbols, depth + 1);
@@ -16723,7 +16778,11 @@ fn render_named_value_depth_inner(
                 | BinOpKind::Lt
                 | BinOpKind::Le
                 | BinOpKind::Gt
-                | BinOpKind::Ge => format!("{l} {op} {r}"),
+                | BinOpKind::Ge
+                | BinOpKind::ULt
+                | BinOpKind::ULe
+                | BinOpKind::UGt
+                | BinOpKind::UGe => format!("{l} {op} {r}"),
                 BinOpKind::Add | BinOpKind::Sub
                     if operand_is_stack_slot_value(func, lhs)
                         || operand_is_stack_slot_value(func, rhs) =>

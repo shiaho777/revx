@@ -103,6 +103,10 @@ impl<'a> RenderCtx<'a> {
                     revx_analysis::ssa::BinOpKind::Le => "<=",
                     revx_analysis::ssa::BinOpKind::Gt => ">",
                     revx_analysis::ssa::BinOpKind::Ge => ">=",
+                    revx_analysis::ssa::BinOpKind::ULt => "<",
+                    revx_analysis::ssa::BinOpKind::ULe => "<=",
+                    revx_analysis::ssa::BinOpKind::UGt => ">",
+                    revx_analysis::ssa::BinOpKind::UGe => ">=",
                     _ => "?",
                 };
                 let r = self.operand_text(rhs);
@@ -207,6 +211,10 @@ impl<'a> RenderCtx<'a> {
                     revx_analysis::ssa::BinOpKind::Le => "<=",
                     revx_analysis::ssa::BinOpKind::Gt => ">",
                     revx_analysis::ssa::BinOpKind::Ge => ">=",
+                    revx_analysis::ssa::BinOpKind::ULt => "<",
+                    revx_analysis::ssa::BinOpKind::ULe => "<=",
+                    revx_analysis::ssa::BinOpKind::UGt => ">",
+                    revx_analysis::ssa::BinOpKind::UGe => ">=",
                 };
                 let name = self.name_of(id);
                 format!("{name} = {l} {op} {r};")

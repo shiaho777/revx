@@ -554,6 +554,36 @@ impl RawMachine {
                 };
                 self.write_x64_operand(dst, value)?;
             }
+            op if op.starts_with("cmov") => {
+                if args.len() < 2 {
+                    bail!(
+                        "x64 {} at {:#x} requires 2 operands",
+                        op,
+                        instruction.address
+                    );
+                }
+                let condition = match &op[4..] {
+                    "e" | "z" => Some("eq"),
+                    "ne" | "nz" => Some("ne"),
+                    "l" | "nge" => Some("lt"),
+                    "le" | "ng" => Some("le"),
+                    "g" | "nle" => Some("gt"),
+                    "ge" | "nl" => Some("ge"),
+                    "b" | "nae" | "c" => Some("lo"),
+                    "be" | "na" => Some("ls"),
+                    "a" | "nbe" => Some("hi"),
+                    "ae" | "nb" | "nc" => Some("hs"),
+                    "s" => Some("mi"),
+                    "ns" => Some("pl"),
+                    "o" => Some("vs"),
+                    "no" => Some("vc"),
+                    _ => None,
+                };
+                if condition.is_some_and(|condition| self.eval_cond(condition)) {
+                    let value = self.read_x64_operand(&args[1])?;
+                    self.write_x64_operand(&args[0], value)?;
+                }
+            }
             "neg" => {
                 let dst = args.first().context("neg missing dst")?;
                 let old = self.read_x64_operand(dst)?;
@@ -1262,6 +1292,10 @@ fn eval_binop(kind: BinOpKind, left: i64, right: i64) -> Result<i64> {
         BinOpKind::Le => i64::from(left <= right),
         BinOpKind::Gt => i64::from(left > right),
         BinOpKind::Ge => i64::from(left >= right),
+        BinOpKind::ULt => i64::from((left as u64) < (right as u64)),
+        BinOpKind::ULe => i64::from((left as u64) <= (right as u64)),
+        BinOpKind::UGt => i64::from((left as u64) > (right as u64)),
+        BinOpKind::UGe => i64::from((left as u64) >= (right as u64)),
     })
 }
 
@@ -1777,6 +1811,31 @@ mod tests {
     }
 
     #[test]
+    fn verifies_x64_cmov_conditional_move() {
+        let func = function(
+            "x64_cmov",
+            &["mov rax, 23", "cmp rdi, rsi", "cmovl rax, rcx", "ret"],
+            vec![
+                variable("a", "rdi"),
+                variable("b", "rsi"),
+                variable("c", "rcx"),
+            ],
+        );
+        let vectors = vec![
+            TestVector {
+                args: vec![3, 5, 10],
+                expected: Some(10),
+            },
+            TestVector {
+                args: vec![5, 3, 10],
+                expected: Some(23),
+            },
+        ];
+        let result = verify_function(Architecture::X86_64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
     fn reports_mismatch_against_expected_vector() {
         let func = function(
             "arm_add",
@@ -2232,19 +2291,13 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_condition_codes_are_reported_unsupported_not_wrong() {
+    fn verifies_arm64_unsigned_condition_codes() {
         let func = function(
             "arm_unsigned_cond",
             &["cmp x0, x1", "csel x0, x2, x3, hi", "ret"],
             four_args(),
         );
         let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
-        assert_eq!(result.status, "unsupported", "{result:?}");
-        assert!(
-            result
-                .unsupported_reasons
-                .iter()
-                .any(|reason| reason.contains("unbound ssa symbol cond"))
-        );
+        assert_eq!(result.status, "verified", "{result:?}");
     }
 }

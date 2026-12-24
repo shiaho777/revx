@@ -715,6 +715,10 @@ fn binop(kind: BinOpKind) -> &'static str {
         BinOpKind::Le => "<=",
         BinOpKind::Gt => ">",
         BinOpKind::Ge => ">=",
+        BinOpKind::ULt => "<",
+        BinOpKind::ULe => "<=",
+        BinOpKind::UGt => ">",
+        BinOpKind::UGe => ">=",
     }
 }
 
