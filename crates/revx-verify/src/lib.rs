@@ -312,6 +312,23 @@ impl RawMachine {
             };
             return Ok(self.select_branch_target(references, taken));
         }
+        if opcode == "tbz" || opcode == "tbnz" {
+            let register = text
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .trim_end_matches(',');
+            let bit = text
+                .split(',')
+                .nth(1)
+                .and_then(|token| parse_immediate(token.trim()))
+                .unwrap_or(0) as u32
+                & 63;
+            let value = self.get(register)?;
+            let set = ((value as u64) >> bit) & 1 == 1;
+            let taken = if opcode == "tbz" { !set } else { set };
+            return Ok(self.select_branch_target(references, taken));
+        }
         if let Some(condition) = opcode.strip_prefix("b.") {
             let taken = self.eval_cond(condition);
             return Ok(self.select_branch_target(references, taken));
@@ -1956,6 +1973,50 @@ mod tests {
             },
         ];
         let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 512);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn verifies_arm64_tbz_branch() {
+        let func = Function {
+            name: "arm_tbz".to_string(),
+            address: 0x1000,
+            size: 0x18,
+            blocks: vec![
+                block(0x1000, &["tbz x0, #0, 0x1010"]),
+                block(0x1004, &["mov x0, #11", "ret"]),
+                block(0x1010, &["mov x0, #23", "ret"]),
+            ],
+            stack_summary: None,
+            arguments: vec![variable("a", "x0")],
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let references = vec![
+            Reference {
+                from: 0x1000,
+                to: 0x1010,
+                kind: ReferenceKind::BranchTrue,
+            },
+            Reference {
+                from: 0x1000,
+                to: 0x1004,
+                kind: ReferenceKind::BranchFalse,
+            },
+        ];
+        let vectors = vec![
+            TestVector {
+                args: vec![4],
+                expected: Some(23),
+            },
+            TestVector {
+                args: vec![5],
+                expected: Some(11),
+            },
+        ];
+        let result = verify_function(Architecture::Arm64, &func, &references, &vectors, 256);
         assert_eq!(result.status, "verified", "{result:?}");
     }
 
