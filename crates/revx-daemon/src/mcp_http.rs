@@ -263,15 +263,6 @@ async fn handle_jsonrpc_post(
         }
     };
 
-    let session_id = match session {
-        Some(s) => s,
-        None => {
-            let id = Uuid::new_v4().to_string();
-            state.sessions.lock().await.insert(id.clone(), ());
-            id
-        }
-    };
-
     if value.is_array() {
         let mut out = Vec::new();
         for item in value.as_array().cloned().unwrap_or_default() {
@@ -280,10 +271,10 @@ async fn handle_jsonrpc_post(
             }
         }
         if out.is_empty() {
-            write_response(stream, 202, "text/plain", b"", Some(&session_id)).await?;
+            write_response(stream, 202, "text/plain", b"", session.as_deref()).await?;
         } else {
             let body = serde_json::to_vec(&serde_json::Value::Array(out))?;
-            write_response(stream, 200, "application/json", &body, Some(&session_id)).await?;
+            write_response(stream, 200, "application/json", &body, session.as_deref()).await?;
         }
         return Ok(());
     }
@@ -291,10 +282,10 @@ async fn handle_jsonrpc_post(
     match dispatch_one(state, value).await {
         Some(resp) => {
             let body = serde_json::to_vec(&resp)?;
-            write_response(stream, 200, "application/json", &body, Some(&session_id)).await?;
+            write_response(stream, 200, "application/json", &body, session.as_deref()).await?;
         }
         None => {
-            write_response(stream, 202, "text/plain", b"", Some(&session_id)).await?;
+            write_response(stream, 202, "text/plain", b"", session.as_deref()).await?;
         }
     }
     Ok(())
@@ -407,7 +398,7 @@ async fn write_cors_preflight(stream: &mut TcpStream, origin: Option<&str>) -> R
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\n\
 Vary: Origin\r\n\
-Access-Control-Allow-Headers: Content-Type, Authorization, X-Revx-Token, Mcp-Session-Id, Accept\r\n\
+Access-Control-Allow-Headers: Content-Type, Authorization, X-Revx-Token, Mcp-Session-Id, Mcp-Method, Mcp-Name, MCP-Protocol-Version, Accept\r\n\
 Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         ));
     }

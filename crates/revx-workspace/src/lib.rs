@@ -9,15 +9,16 @@ use revx_core::{
     ArtifactReadResponse, ArtifactReference, ArtifactSearchHit, BasicBlock, BinaryRecord,
     CompoundFile, DebugImportStatus, Evidence, EvidenceGraphEdge, EvidenceGraphNode,
     EvidenceGraphResponse, EvidenceProvenance, Function, FunctionOverview, FunctionSearchHit,
-    Hypothesis, ObjectAnalysisStatus, ObjectAnalysisSummary, ObjectAnalyzeResponse,
-    ObjectAnalyzerKind, ObjectCarveSignaturesResponse, ObjectContentMatch, ObjectContentSearchMode,
-    ObjectContentSearchResponse, ObjectEdge, ObjectEdgeKind, ObjectExtractRangeResponse,
-    ObjectGraph, ObjectKind, ObjectMaterializeResponse, ObjectPluginDefinition,
-    ObjectProfileResponse, ObjectSearchHit, ObjectSignatureCarve, ObjectSignatureHit,
-    ObjectSignatureScanResponse, PROJECT_SCHEMA_VERSION, ProjectConfig, PseudocodeUnit, Reference,
-    Report, SearchBytesResponse, StringLiteral, Survey, SymbolicConstraint, SymbolicSolveResponse,
-    SymbolicSolveStatus, SymbolicVariable, TraceEvent, TypeDef, TypeSource, UniversalObject,
-    Variable, is_compound_file, parse_address, parse_project_config,
+    Hypothesis, InvestigationRecord, ObjectAnalysisStatus, ObjectAnalysisSummary,
+    ObjectAnalyzeResponse, ObjectAnalyzerKind, ObjectCarveSignaturesResponse, ObjectContentMatch,
+    ObjectContentSearchMode, ObjectContentSearchResponse, ObjectEdge, ObjectEdgeKind,
+    ObjectExtractRangeResponse, ObjectGraph, ObjectKind, ObjectMaterializeResponse,
+    ObjectPluginDefinition, ObjectProfileResponse, ObjectSearchHit, ObjectSignatureCarve,
+    ObjectSignatureHit, ObjectSignatureScanResponse, PROJECT_SCHEMA_VERSION, ProjectConfig,
+    PseudocodeUnit, Reference, Report, SearchBytesResponse, StringLiteral, Survey,
+    SymbolicConstraint, SymbolicSolveResponse, SymbolicSolveStatus, SymbolicVariable, TraceEvent,
+    TypeDef, TypeSource, UniversalObject, Variable, is_compound_file, parse_address,
+    parse_project_config,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use ruzstd::decoding::StreamingDecoder as ZstdDecoder;
@@ -3160,6 +3161,12 @@ impl Workspace {
             .transpose()
     }
 
+    pub fn function_binary_id(&self, query: &str) -> Result<Option<String>> {
+        Ok(self
+            .resolve_function_locator(query)?
+            .map(|locator| locator.binary_id))
+    }
+
     pub fn strategy_pseudocode_cache_name(address: u64, strategy: &str) -> String {
         format!("pseudo/{address:x}/{strategy}.json")
     }
@@ -3407,6 +3414,35 @@ impl Workspace {
             "SELECT from_addr, to_addr, kind FROM code_references ORDER BY from_addr ASC, to_addr ASC",
         )?;
         let rows = stmt.query_map([], map_reference_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_binary_references(&self, binary_id: &str) -> Result<Vec<Reference>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT from_addr, to_addr, kind FROM code_references WHERE binary_id = ?1 ORDER BY from_addr ASC, to_addr ASC",
+        )?;
+        let rows = stmt.query_map([binary_id], map_reference_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_binary_function_locators(
+        &self,
+        binary_id: &str,
+    ) -> Result<Vec<(u64, u64, String)>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT address, size, name FROM functions WHERE binary_id = ?1 ORDER BY address ASC",
+        )?;
+        let rows = stmt.query_map([binary_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u64,
+                row.get::<_, i64>(1)? as u64,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -4324,6 +4360,70 @@ impl Workspace {
         .map_err(Into::into)
     }
 
+    pub fn save_investigation(&self, record: &InvestigationRecord) -> Result<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO investigations(id, subject, goal, status, state_json, created_at, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, goal = excluded.goal, \
+             status = excluded.status, state_json = excluded.state_json, updated_at = excluded.updated_at",
+            params![
+                record.id,
+                record.subject,
+                record.goal,
+                record.status,
+                serde_json::to_string(&record.state)?,
+                record.created_at.to_rfc3339(),
+                record.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_investigation(&self, id: &str) -> Result<Option<InvestigationRecord>> {
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT id, subject, goal, status, state_json, created_at, updated_at \
+             FROM investigations WHERE id = ?1 LIMIT 1",
+            [id],
+            map_investigation_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_investigations(
+        &self,
+        subject: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<InvestigationRecord>> {
+        let conn = self.connection()?;
+        let limit = limit.clamp(1, 500) as i64;
+        if let Some(subject) = subject {
+            let mut stmt = conn.prepare(
+                "SELECT id, subject, goal, status, state_json, created_at, updated_at \
+                 FROM investigations WHERE subject = ?1 ORDER BY updated_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![subject, limit], map_investigation_row)?;
+            let mut records = Vec::new();
+            for row in rows {
+                records.push(row?);
+            }
+            Ok(records)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, subject, goal, status, state_json, created_at, updated_at \
+                 FROM investigations ORDER BY updated_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_investigation_row)?;
+            let mut records = Vec::new();
+            for row in rows {
+                records.push(row?);
+            }
+            Ok(records)
+        }
+    }
+
     pub fn query_traces(&self, kind: Option<&str>, limit: usize) -> Result<Vec<TraceEvent>> {
         let conn = self.connection()?;
         let capped_limit = limit.min(1000);
@@ -4871,10 +4971,13 @@ impl Workspace {
             let mut stmt = conn.prepare_cached(
                 "SELECT binary_id, name, address, size FROM functions WHERE address = ?1 LIMIT 1",
             )?;
-            return stmt
+            let found = stmt
                 .query_row([address as i64], map_function_locator_row)
                 .optional()
-                .map_err(Into::into);
+                .map_err(anyhow::Error::from)?;
+            if found.is_some() {
+                return Ok(found);
+            }
         }
 
         let mut stmt = conn.prepare(
@@ -6514,6 +6617,25 @@ fn function_range_for_address(
     }
     let candidate = &ranges[index - 1];
     (address >= candidate.0 && address < candidate.1).then_some(candidate)
+}
+
+fn map_investigation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InvestigationRecord> {
+    let created_raw: String = row.get(5)?;
+    let updated_raw: String = row.get(6)?;
+    Ok(InvestigationRecord {
+        id: row.get(0)?,
+        subject: row.get(1)?,
+        goal: row.get(2)?,
+        status: row.get(3)?,
+        state: serde_json::from_str(&row.get::<_, String>(4)?)
+            .unwrap_or_else(|_| serde_json::json!({})),
+        created_at: DateTime::parse_from_rfc3339(&created_raw)
+            .map(|value| value.with_timezone(&Utc))
+            .unwrap_or_else(|_| utc_now()),
+        updated_at: DateTime::parse_from_rfc3339(&updated_raw)
+            .map(|value| value.with_timezone(&Utc))
+            .unwrap_or_else(|_| utc_now()),
+    })
 }
 
 fn map_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {

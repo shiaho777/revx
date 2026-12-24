@@ -874,6 +874,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "revx-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "revx-core",
+ "revx-daemon",
+ "revx-testkit",
+ "revx-verify",
+ "revx-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "revx-core"
 version = "0.1.0"
 dependencies = [
@@ -896,6 +911,7 @@ dependencies = [
  "revx-dex",
  "revx-loader",
  "revx-testkit",
+ "revx-verify",
  "revx-workspace",
  "serde",
  "serde_json",
@@ -983,6 +999,17 @@ name = "revx-testkit"
 version = "0.1.0"
 dependencies = [
  "revx-core",
+]
+
+[[package]]
+name = "revx-verify"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "revx-analysis",
+ "revx-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

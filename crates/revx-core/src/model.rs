@@ -443,6 +443,17 @@ pub struct Hypothesis {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvestigationRecord {
+    pub id: String,
+    pub subject: String,
+    pub goal: String,
+    pub status: String,
+    pub state: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceEvent {
     pub timestamp: DateTime<Utc>,
     pub process: String,

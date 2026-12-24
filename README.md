@@ -65,6 +65,8 @@ Native decompiler diagnostics (ARM64/x64 SSA): `REVX_REGION_TREE=0` forces linea
 
 Benchmarks: `scripts/bench.sh` runs the criterion suite (`cargo bench -p revx-analysis --bench analyze`) in lean and full-memory passes and writes a CSV baseline to `target/bench-results/<stamp>/summary.csv`.
 
+Agent toolchain benchmark: `scripts/revx-bench.sh` runs the hermetic `revx-bench` suite and writes `target/revx-bench/<stamp>/report.json`. It covers MCP discovery, async tasks, provenance gating, interprocedural analysis, patch diff, investigation state, and differential verification, reporting `solve_rate`, stage score, tool calls, estimated tokens, peak response size, false-claim rate, and untrusted-boundary coverage. It is a deterministic backend baseline, not a claim about frontier LLM task success.
+
 ## Commands
 
 The public command surface is constrained to the v1 plan:
@@ -112,12 +114,26 @@ Large payloads are written into `.revx/artifacts/` as content-addressed blobs. S
   - Windows: named pipe (`\\.\pipe\revx-<hash>`), path marker at `.revx/daemon.pipe`
 - MCP transport default:
   - stdio JSON-RPC surface exposing only high-level tools
+  - protocol versions `2026-07-28`, `2025-11-25`, and legacy `2024-11-05`
+  - modern clients receive a bounded core tool surface (`project_open`, `project_status`, `artifact_read`, `tool_search`, `tool_call`, `response_page`, `claim_validate`) instead of loading every capability up front
+  - `REVX_MCP_TOOL_PROFILE=full` restores the full 47-tool catalog; legacy clients keep it by default
+  - deterministic `tools/list` pagination, `server/discover`, `resultType`, `outputSchema`, tool annotations and `execution.taskSupport`
+  - MCP Tasks extension support (`io.modelcontextprotocol/tasks`) for `analysis_run`, `object_pipeline`, `investigation_run`, `object_analyze_binary`, and `dex_decompile`; task records persist under `.revx/cache/mcp_tasks/`
+  - oversized modern tool responses are budgeted at 32 KiB structured payload; the first chunk and `nextCursor` are returned, and `response_page` reads the remaining chunks
+  - binary-derived tool text is wrapped as untrusted data; `claim_validate` requires independent origins (or a dynamic verification origin) before a claim is marked supported
 - Optional HTTP MCP transport (`revx-engine mcp http --bind 127.0.0.1:9310`):
   - requires a bearer token: `--token` or `REVX_MCP_TOKEN`; when neither is set a token is generated into `.revx/mcp-token` (owner-only permissions) and reused on later starts
   - clients send `Authorization: Bearer <token>` (or `X-Revx-Token`); requests without a valid token get 401, including `/health`
   - no wildcard CORS: browsers cannot read responses cross-origin; preflight only reflects loopback origins
 
-The high-level MCP tools are:
+The core MCP meta tools are:
+
+- `tool_search` - search the full capability catalog and load only matching schemas
+- `tool_call` - invoke a capability discovered through `tool_search`
+- `response_page` - paginate an oversized budgeted response
+- `claim_validate` - group evidence by origin and reject unsupported claims
+
+The full capability catalog discovered through `tool_search` includes:
 
 - `project_open`
 - `project_status`
@@ -139,9 +155,48 @@ The high-level MCP tools are:
 - `analysis_brief`
 - `trace_import`
 - `trace_query`
+- `investigation_start` - start or resume a persisted investigation with a seeded frontier
+- `investigation_next` - rank pending targets by `uncertainty * impact * (1 + evidence_gap) / estimated_tokens`
+- `investigation_record` - record visits, token spend, discovered children, and claim status
+- `investigation_checkpoint` - snapshot or restore frontier, visits, and claims
+- `investigation_report` - render a deterministic report from persisted investigation state
 
+Investigation state is stored in SQLite (`investigations` table, schema version 7). The frontier, visits, claims, and checkpoints are serialized in `state_json`; every update is durable across daemon restarts.
 
+Interprocedural MCP tools:
 
+- `function_summary` - direct callees/callers, indirect call sites, unresolved flags, string references, stack frame/calling convention, and external-call signal
+- `call_targets` - indirect call target sets: resolved analyzer references plus a bounded address-taken over-approximation for unresolved sites
+- `dataflow_slice` - forward/backward slice over the persisted reference graph from an address, function, or string
+- `vtable_scan` - contiguous 8-byte address-taken function pointer tables as structural vtable candidates
+
+These summaries are deterministic and evidence-oriented: `candidate_set` and `function_pointer_table` outputs are explicitly marked as candidates, not proof of runtime dispatch.
+
+Multi-backend and diff MCP tools:
+
+- `backend_list` - native backend plus optional `ghidra`, `ida`, and `binaryninja` external adapters; unavailable adapters report `available: false`
+- `backend_decompile` - canonical decompile result with a `backend` and `origin` field
+- `backend_compare` - run the same function through available backends, compare pseudocode text and call-summary fields, and return `agree` / `disagree` / `single_backend` without auto-resolving disagreements
+- `patch_diff` - match functions between two analyzed binaries and classify unchanged, modified, added, and removed functions; similarity is explicitly marked as candidate matching
+
+External adapters use a small process contract:
+
+```text
+<program> decompile <binary_path> <query>
+```
+
+They must print one JSON object to stdout. Configure them with `REVX_GHIDRA_ADAPTER_BIN`, `REVX_IDA_ADAPTER_BIN`, or `REVX_BINJA_ADAPTER_BIN`. Each backend result carries a distinct origin so `backend_compare` can surface disagreements instead of collapsing them into one answer.
+
+Semantic verification MCP tool:
+
+- `verify_function` - differentially executes a single-block integer function through two independent paths: a raw instruction interpreter and ReVX's lifted SSA interpreter
+- supported subset for v1: single basic block, integer register arithmetic/bitwise operations, no memory loads/stores, calls, branches, or phis
+- default vectors cover zero, one, small positive pairs, negative values, and a full-range boundary; callers can supply `vectors: [{args, expected}]` to add an oracle
+- status is `verified`, `mismatch`, or `unsupported`
+- verified and mismatch runs are persisted as evidence with provenance source `differential_ir_verification`; mismatches use kind `verification_contradiction`
+- `claim_validate` treats a dynamic verification origin as sufficient support and a verification contradiction as `contradicted`
+
+The verifier proves raw-instruction versus lifted-SSA consistency for the supported subset. It does not yet claim compiled pseudocode equivalence, memory semantics, or multi-block control flow.
 
 ## MCP
 

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/revx-analysis",
+    "crates/revx-bench",
     "crates/revx-app",
     "crates/revx-arch-arm64",
     "crates/revx-arch-x64",
@@ -12,6 +13,7 @@ members = [
     "crates/revx-query",
     "crates/revx-engine",
     "crates/revx-testkit",
+    "crates/revx-verify",
     "crates/revx-workspace",
 ]
 resolver = "2"

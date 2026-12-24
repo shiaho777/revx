@@ -1,0 +1,733 @@
+use anyhow::{Context, Result, bail};
+use revx_analysis::ssa::{
+    BinOpKind, Operand, SsaFunction, SsaOp, UnaryOpKind, lift_arm64_to_ssa, lift_x64_to_ssa,
+};
+use revx_core::{Architecture, BasicBlock, Function, Instruction, Reference, Variable};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestVector {
+    #[serde(default)]
+    pub args: Vec<i64>,
+    #[serde(default)]
+    pub expected: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationMismatch {
+    pub vector_index: usize,
+    pub args: Vec<i64>,
+    pub raw_result: Option<i64>,
+    pub ssa_result: Option<i64>,
+    pub expected: Option<i64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationResult {
+    pub function: String,
+    pub address: u64,
+    pub architecture: String,
+    pub status: String,
+    pub tested_vectors: usize,
+    pub mismatches: Vec<VerificationMismatch>,
+    pub unsupported_reasons: Vec<String>,
+    pub supported_subset: String,
+    pub provenance: VerificationProvenance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationProvenance {
+    pub source: String,
+    pub basis: String,
+    pub scope: String,
+}
+
+pub fn default_vectors(argument_count: usize) -> Vec<TestVector> {
+    let make = |values: &[i64]| TestVector {
+        args: values.iter().take(argument_count).copied().collect(),
+        expected: None,
+    };
+    let mut vectors = vec![make(&[]), make(&[1]), make(&[1, 2, 3, 4]), make(&[-1, 7])];
+    vectors.push(make(&[0x7fff_ffff, 1, 2, 3]));
+    vectors.push(make(&[i64::MIN + 1, -3, 5, 7]));
+    if argument_count > 0 {
+        vectors.push(TestVector {
+            args: (0..argument_count).map(|index| index as i64 + 1).collect(),
+            expected: None,
+        });
+    }
+    vectors
+}
+
+struct RawMachine {
+    arch: Architecture,
+    regs: HashMap<String, i64>,
+}
+
+impl RawMachine {
+    fn new(arch: Architecture, arguments: &[Variable], args: &[i64]) -> Result<Self> {
+        let mut regs = HashMap::new();
+        for (index, value) in args.iter().enumerate() {
+            let register = arguments
+                .get(index)
+                .map(|argument| argument.location.trim().to_ascii_lowercase())
+                .filter(|location| !location.is_empty())
+                .unwrap_or_else(|| default_arg_register(arch, index).to_string());
+            regs.insert(normalize_raw_register(&register), *value);
+        }
+        Ok(Self { arch, regs })
+    }
+
+    fn get(&self, register: &str) -> Result<i64> {
+        let register = normalize_raw_register(register);
+        self.regs
+            .get(&register)
+            .copied()
+            .with_context(|| format!("uninitialized register {register}"))
+    }
+
+    fn set(&mut self, register: &str, value: i64) {
+        let register = normalize_raw_register(register);
+        self.regs.insert(register, value);
+    }
+
+    fn run(&mut self, blocks: &[BasicBlock], ret_register: &str, max_steps: usize) -> Result<i64> {
+        let mut steps = 0usize;
+        for block in blocks {
+            for instruction in &block.instructions {
+                steps += 1;
+                if steps > max_steps {
+                    bail!("instruction step limit {max_steps} exceeded");
+                }
+                let text = instruction.text.trim();
+                if text.is_empty() || text == "nop" || text == "endbr64" {
+                    continue;
+                }
+                if is_ret(text) {
+                    return self.get(ret_register);
+                }
+                match self.arch {
+                    Architecture::Arm64 => self.exec_arm64(instruction, text)?,
+                    Architecture::X86_64 => self.exec_x64(instruction, text)?,
+                    other => bail!("unsupported architecture for raw execution: {other:?}"),
+                }
+            }
+        }
+        self.get(ret_register)
+    }
+
+    fn exec_arm64(&mut self, instruction: &Instruction, text: &str) -> Result<()> {
+        let parts = split_operands(text);
+        let Some(opcode) = parts.first() else {
+            return Ok(());
+        };
+        let args = &parts[1..];
+        match opcode.as_str() {
+            "mov" | "movz" | "movn" => {
+                let dst = args.first().context("mov missing dst")?;
+                let src = args.get(1).context("mov missing src")?;
+                let value = if let Some(imm) = parse_immediate(src) {
+                    imm
+                } else {
+                    self.get(src)?
+                };
+                self.set(dst, value);
+            }
+            "add" | "sub" | "mul" | "and" | "orr" | "eor" | "lsl" | "lsr" | "asr" => {
+                if args.len() < 3 {
+                    bail!(
+                        "arm64 {} at {:#x} requires 3 operands",
+                        opcode,
+                        instruction.address
+                    );
+                }
+                let dst = &args[0];
+                let lhs = self.get(&args[1])?;
+                let rhs = if let Some(imm) = parse_immediate(&args[2]) {
+                    imm
+                } else {
+                    self.get(&args[2])?
+                };
+                let value = match opcode.as_str() {
+                    "add" => lhs.wrapping_add(rhs),
+                    "sub" => lhs.wrapping_sub(rhs),
+                    "mul" => lhs.wrapping_mul(rhs),
+                    "and" => lhs & rhs,
+                    "orr" => lhs | rhs,
+                    "eor" => lhs ^ rhs,
+                    "lsl" => ((lhs as u64) << (rhs as u32 & 63)) as i64,
+                    "lsr" => ((lhs as u64) >> (rhs as u32 & 63)) as i64,
+                    "asr" => lhs >> (rhs as u32 & 63),
+                    _ => unreachable!(),
+                };
+                self.set(dst, value);
+            }
+            "neg" => {
+                let dst = args.first().context("neg missing dst")?;
+                let src = args.get(1).context("neg missing src")?;
+                self.set(dst, self.get(src)?.wrapping_neg());
+            }
+            "cmp" => {}
+            other => bail!(
+                "unsupported arm64 instruction at {:#x}: {other}",
+                instruction.address
+            ),
+        }
+        Ok(())
+    }
+
+    fn exec_x64(&mut self, instruction: &Instruction, text: &str) -> Result<()> {
+        let parts = split_operands(text);
+        let Some(opcode) = parts.first() else {
+            return Ok(());
+        };
+        let args = &parts[1..];
+        match opcode.as_str() {
+            "mov" | "movabs" => {
+                let dst = args.first().context("mov missing dst")?;
+                let src = args.get(1).context("mov missing src")?;
+                let value = if let Some(imm) = parse_immediate(src) {
+                    imm
+                } else {
+                    self.get(src)?
+                };
+                self.set(dst, value);
+            }
+            "add" | "sub" | "imul" | "and" | "or" | "xor" | "shl" | "sar" | "shr" => {
+                if args.len() < 2 {
+                    bail!(
+                        "x64 {} at {:#x} requires 2 operands",
+                        opcode,
+                        instruction.address
+                    );
+                }
+                let dst = &args[0];
+                let lhs = if opcode == "xor" && args[0] == args[1] {
+                    0
+                } else {
+                    self.get(dst)?
+                };
+                let rhs = if let Some(imm) = parse_immediate(&args[1]) {
+                    imm
+                } else {
+                    self.get(&args[1])?
+                };
+                let value = match opcode.as_str() {
+                    "add" => lhs.wrapping_add(rhs),
+                    "sub" => lhs.wrapping_sub(rhs),
+                    "imul" => lhs.wrapping_mul(rhs),
+                    "and" => lhs & rhs,
+                    "or" => lhs | rhs,
+                    "xor" => lhs ^ rhs,
+                    "shl" => ((lhs as u64) << (rhs as u32 & 63)) as i64,
+                    "sar" => lhs >> (rhs as u32 & 63),
+                    "shr" => ((lhs as u64) >> (rhs as u32 & 63)) as i64,
+                    _ => unreachable!(),
+                };
+                self.set(dst, value);
+            }
+            "lea" => {
+                let dst = args.first().context("lea missing dst")?;
+                let src = args.get(1).context("lea missing src")?;
+                let value = self.eval_lea(src)?;
+                self.set(dst, value);
+            }
+            "cmp" | "test" => {}
+            other => bail!(
+                "unsupported x64 instruction at {:#x}: {other}",
+                instruction.address
+            ),
+        }
+        Ok(())
+    }
+
+    fn eval_lea(&self, src: &str) -> Result<i64> {
+        let inner = src
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .replace(' ', "");
+        let mut total = 0i64;
+        let mut sign = 1i64;
+        let mut token = String::new();
+        for ch in inner.chars() {
+            if ch == '+' || ch == '-' {
+                total = total.wrapping_add(sign.wrapping_mul(self.lea_term(&token)?));
+                token.clear();
+                sign = if ch == '-' { -1 } else { 1 };
+            } else {
+                token.push(ch);
+            }
+        }
+        if !token.is_empty() {
+            total = total.wrapping_add(sign.wrapping_mul(self.lea_term(&token)?));
+        }
+        Ok(total)
+    }
+
+    fn lea_term(&self, term: &str) -> Result<i64> {
+        if term.is_empty() {
+            return Ok(0);
+        }
+        if let Some((left, right)) = term.split_once('*') {
+            let scale = right
+                .parse::<i64>()
+                .with_context(|| format!("invalid lea scale in {term}"))?;
+            return Ok(self.get(left)?.wrapping_mul(scale));
+        }
+        if let Some(imm) = parse_immediate(term) {
+            return Ok(imm);
+        }
+        self.get(term)
+    }
+}
+
+fn split_operands(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn normalize_raw_register(register: &str) -> String {
+    let register = register
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    match register {
+        "x29" => "fp".to_string(),
+        "x30" => "lr".to_string(),
+        _ => register.to_ascii_lowercase(),
+    }
+}
+
+fn default_arg_register(arch: Architecture, index: usize) -> &'static str {
+    match arch {
+        Architecture::Arm64 => match index {
+            0 => "x0",
+            1 => "x1",
+            2 => "x2",
+            3 => "x3",
+            4 => "x4",
+            5 => "x5",
+            6 => "x6",
+            _ => "x7",
+        },
+        Architecture::X86_64 => match index {
+            0 => "rdi",
+            1 => "rsi",
+            2 => "rdx",
+            3 => "rcx",
+            4 => "r8",
+            5 => "r9",
+            _ => "r10",
+        },
+        _ => "arg",
+    }
+}
+
+fn parse_immediate(value: &str) -> Option<i64> {
+    let cleaned = value.trim().trim_start_matches('#').trim_start_matches('$');
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(hex) = cleaned.strip_prefix("0x") {
+        return i64::from_str_radix(hex.trim_start_matches('-'), 16)
+            .ok()
+            .map(|value| {
+                if cleaned.starts_with("-0x") {
+                    -value
+                } else {
+                    value
+                }
+            });
+    }
+    cleaned.parse::<i64>().ok()
+}
+
+fn is_ret(text: &str) -> bool {
+    text == "ret"
+        || text == "retn"
+        || text.starts_with("ret ")
+        || text == "retaa"
+        || text == "retab"
+}
+
+struct SsaEvaluator<'a> {
+    func: &'a SsaFunction,
+    values: HashMap<u32, i64>,
+    symbols: HashMap<String, i64>,
+    return_value: Option<i64>,
+    steps: usize,
+    max_steps: usize,
+}
+
+impl<'a> SsaEvaluator<'a> {
+    fn new(func: &'a SsaFunction, symbols: HashMap<String, i64>, max_steps: usize) -> Self {
+        Self {
+            func,
+            values: HashMap::new(),
+            symbols,
+            return_value: None,
+            steps: 0,
+            max_steps,
+        }
+    }
+
+    fn eval_operand(&self, operand: &Operand) -> Result<i64> {
+        match operand {
+            Operand::Value(id) => self
+                .values
+                .get(&id.0)
+                .copied()
+                .with_context(|| format!("ssa value {} is not defined", id.0)),
+            Operand::Constant(value) => Ok(*value),
+            Operand::Symbol(name) => self
+                .symbols
+                .get(name)
+                .copied()
+                .with_context(|| format!("unbound ssa symbol {name}")),
+            Operand::Deref { .. } => {
+                bail!("memory dereference is outside the v1 verification subset")
+            }
+        }
+    }
+
+    fn run(&mut self) -> Result<i64> {
+        for instruction in &self.func.values {
+            self.steps += 1;
+            if self.steps > self.max_steps {
+                bail!("ssa step limit {} exceeded", self.max_steps);
+            }
+            let values = match &instruction.op {
+                SsaOp::Copy { src } => Some(self.eval_operand(src)?),
+                SsaOp::BinOp { kind, lhs, rhs } => {
+                    let left = self.eval_operand(lhs)?;
+                    let right = self.eval_operand(rhs)?;
+                    Some(eval_binop(*kind, left, right)?)
+                }
+                SsaOp::UnaryOp { kind, src } => {
+                    let value = self.eval_operand(src)?;
+                    Some(match kind {
+                        UnaryOpKind::Neg => value.wrapping_neg(),
+                        UnaryOpKind::Not => !value,
+                        UnaryOpKind::Bswap => value.swap_bytes(),
+                    })
+                }
+                SsaOp::Select {
+                    cond,
+                    true_val,
+                    false_val,
+                } => {
+                    let condition = self.eval_operand(cond)?;
+                    Some(if condition != 0 {
+                        self.eval_operand(true_val)?
+                    } else {
+                        self.eval_operand(false_val)?
+                    })
+                }
+                SsaOp::Return { value } => {
+                    self.return_value = match value {
+                        Some(value) => Some(self.eval_operand(value)?),
+                        None => None,
+                    };
+                    None
+                }
+                SsaOp::Load { .. }
+                | SsaOp::Store { .. }
+                | SsaOp::Call { .. }
+                | SsaOp::Branch { .. }
+                | SsaOp::Jump { .. }
+                | SsaOp::Phi { .. }
+                | SsaOp::Unknown => {
+                    bail!(
+                        "ssa op at {:#x} is outside the v1 verification subset: {:?}",
+                        instruction.source_addr,
+                        instruction.op
+                    );
+                }
+            };
+            if let Some(value) = values {
+                self.values.insert(instruction.id.0, value);
+            }
+        }
+        self.return_value
+            .context("ssa evaluation produced no return value")
+    }
+}
+
+fn eval_binop(kind: BinOpKind, left: i64, right: i64) -> Result<i64> {
+    Ok(match kind {
+        BinOpKind::Add => left.wrapping_add(right),
+        BinOpKind::Sub => left.wrapping_sub(right),
+        BinOpKind::Mul => left.wrapping_mul(right),
+        BinOpKind::Div => {
+            if right == 0 {
+                bail!("division by zero in verification input");
+            }
+            left.wrapping_div(right)
+        }
+        BinOpKind::Mod => {
+            if right == 0 {
+                bail!("modulo by zero in verification input");
+            }
+            left.wrapping_rem(right)
+        }
+        BinOpKind::And => left & right,
+        BinOpKind::Or => left | right,
+        BinOpKind::Xor => left ^ right,
+        BinOpKind::Shl => ((left as u64) << (right as u32 & 63)) as i64,
+        BinOpKind::Shr => ((left as u64) >> (right as u32 & 63)) as i64,
+        BinOpKind::Sar => left >> (right as u32 & 63),
+        BinOpKind::Eq => i64::from(left == right),
+        BinOpKind::Ne => i64::from(left != right),
+        BinOpKind::Lt => i64::from(left < right),
+        BinOpKind::Le => i64::from(left <= right),
+        BinOpKind::Gt => i64::from(left > right),
+        BinOpKind::Ge => i64::from(left >= right),
+    })
+}
+
+pub fn verify_function(
+    architecture: Architecture,
+    function: &Function,
+    references: &[Reference],
+    vectors: &[TestVector],
+    max_steps: usize,
+) -> VerificationResult {
+    let mut result = VerificationResult {
+        function: function.name.clone(),
+        address: function.address,
+        architecture: format!("{architecture:?}").to_ascii_lowercase(),
+        status: "unsupported".to_string(),
+        tested_vectors: 0,
+        mismatches: Vec::new(),
+        unsupported_reasons: Vec::new(),
+        supported_subset: "single basic block; integer register arithmetic and bitwise ops; no memory loads/stores, calls, branches, or phis".to_string(),
+        provenance: VerificationProvenance {
+            source: "differential_ir_verification".to_string(),
+            basis: "independent raw instruction interpreter versus ReVX lifted SSA interpreter".to_string(),
+            scope: "raw-vs-SSA lifting consistency, not compiled pseudocode equivalence".to_string(),
+        },
+    };
+    if matches!(architecture, Architecture::Unknown) {
+        result
+            .unsupported_reasons
+            .push("architecture is not identified as arm64 or x86_64".to_string());
+        return result;
+    }
+    if function.blocks.len() != 1 {
+        result.unsupported_reasons.push(format!(
+            "v1 verifier requires exactly one basic block, found {}",
+            function.blocks.len()
+        ));
+        return result;
+    }
+    if function.blocks[0].instructions.is_empty() {
+        result
+            .unsupported_reasons
+            .push("function has no decoded instructions".to_string());
+        return result;
+    }
+    let ssa = match architecture {
+        Architecture::Arm64 => lift_arm64_to_ssa(&function.blocks, references, &function.arguments),
+        Architecture::X86_64 => lift_x64_to_ssa(&function.blocks, references, &function.arguments),
+        _ => unreachable!(),
+    };
+    let ret_register = match architecture {
+        Architecture::Arm64 => "x0",
+        Architecture::X86_64 => "rax",
+        _ => unreachable!(),
+    };
+    let vectors = if vectors.is_empty() {
+        default_vectors(function.arguments.len())
+    } else {
+        vectors.to_vec()
+    };
+    let mut evaluated = 0usize;
+    for (index, vector) in vectors.iter().enumerate().take(256) {
+        let args = if vector.args.len() == function.arguments.len() {
+            vector.args.clone()
+        } else {
+            let mut args = vector.args.clone();
+            args.resize(function.arguments.len(), 0);
+            args
+        };
+        let raw = RawMachine::new(architecture, &function.arguments, &args)
+            .and_then(|mut machine| machine.run(&function.blocks, ret_register, max_steps));
+        let symbols = build_ssa_symbols(architecture, &function.arguments, &args);
+        let ssa_out = SsaEvaluator::new(&ssa, symbols, max_steps).run();
+        match (raw, ssa_out) {
+            (Ok(raw_value), Ok(ssa_value)) => {
+                evaluated += 1;
+                let mut reasons = Vec::new();
+                if raw_value != ssa_value {
+                    reasons.push(format!("raw={raw_value} ssa={ssa_value}"));
+                }
+                if let Some(expected) = vector.expected
+                    && raw_value != expected
+                {
+                    reasons.push(format!("raw={raw_value} expected={expected}"));
+                }
+                if !reasons.is_empty() {
+                    result.mismatches.push(VerificationMismatch {
+                        vector_index: index,
+                        args,
+                        raw_result: Some(raw_value),
+                        ssa_result: Some(ssa_value),
+                        expected: vector.expected,
+                        reason: reasons.join("; "),
+                    });
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                if result.unsupported_reasons.is_empty() {
+                    result.unsupported_reasons.push(format!("{error:#}"));
+                }
+                break;
+            }
+        }
+    }
+    result.tested_vectors = evaluated;
+    result.status = if !result.unsupported_reasons.is_empty() {
+        "unsupported".to_string()
+    } else if !result.mismatches.is_empty() {
+        "mismatch".to_string()
+    } else if evaluated == 0 {
+        "unsupported".to_string()
+    } else {
+        "verified".to_string()
+    };
+    result
+}
+
+fn build_ssa_symbols(
+    architecture: Architecture,
+    arguments: &[Variable],
+    args: &[i64],
+) -> HashMap<String, i64> {
+    let mut symbols = HashMap::new();
+    for (index, value) in args.iter().enumerate() {
+        if let Some(argument) = arguments.get(index) {
+            symbols.insert(argument.name.clone(), *value);
+            let register = if argument.location.trim().is_empty() {
+                default_arg_register(architecture, index).to_string()
+            } else {
+                normalize_raw_register(&argument.location)
+            };
+            symbols.insert(register, *value);
+        }
+        let register = default_arg_register(architecture, index).to_string();
+        symbols.entry(register).or_insert(*value);
+    }
+    symbols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revx_core::{VariableRole, VariableStorage};
+    use std::sync::Arc;
+
+    fn variable(name: &str, location: &str) -> Variable {
+        Variable {
+            name: name.to_string(),
+            role: VariableRole::Argument,
+            storage: VariableStorage::Register,
+            type_name: Some("int64_t".to_string()),
+            confidence: 1.0,
+            location: location.to_string(),
+            evidence_ids: Vec::new(),
+        }
+    }
+
+    fn function(name: &str, instructions: &[&str], arguments: Vec<Variable>) -> Function {
+        let blocks = vec![BasicBlock {
+            address: 0x1000,
+            size: 0x40,
+            instructions: instructions
+                .iter()
+                .enumerate()
+                .map(|(index, text)| Instruction {
+                    address: 0x1000 + index as u64 * 4,
+                    bytes: Arc::from("00000000"),
+                    text: Arc::from(*text),
+                })
+                .collect(),
+        }];
+        Function {
+            name: name.to_string(),
+            address: 0x1000,
+            size: 0x40,
+            blocks,
+            stack_summary: None,
+            arguments,
+            locals: Vec::new(),
+            pseudocode: None,
+            evidence_ids: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verifies_arm64_add_against_ssa() {
+        let func = function(
+            "arm_add",
+            &["add x0, x0, x1", "ret"],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+        assert!(result.tested_vectors >= 4);
+    }
+
+    #[test]
+    fn verifies_x64_add_against_ssa() {
+        let func = function(
+            "x64_add",
+            &["mov rax, rdi", "add rax, rsi", "ret"],
+            vec![variable("a", "rdi"), variable("b", "rsi")],
+        );
+        let result = verify_function(Architecture::X86_64, &func, &[], &[], 256);
+        assert_eq!(result.status, "verified", "{result:?}");
+    }
+
+    #[test]
+    fn reports_mismatch_against_expected_vector() {
+        let func = function(
+            "arm_add",
+            &["add x0, x0, x1", "ret"],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let vectors = vec![TestVector {
+            args: vec![2, 3],
+            expected: Some(6),
+        }];
+        let result = verify_function(Architecture::Arm64, &func, &[], &vectors, 256);
+        assert_eq!(result.status, "mismatch");
+        assert_eq!(result.mismatches.len(), 1);
+        assert!(result.mismatches[0].reason.contains("expected=6"));
+    }
+
+    #[test]
+    fn marks_control_flow_unsupported() {
+        let mut func = function(
+            "branchy",
+            &["add x0, x0, x1", "ret"],
+            vec![variable("a", "x0"), variable("b", "x1")],
+        );
+        let second = func.blocks[0].clone();
+        func.blocks.push(second);
+        let result = verify_function(Architecture::Arm64, &func, &[], &[], 256);
+        assert_eq!(result.status, "unsupported");
+        assert!(
+            result
+                .unsupported_reasons
+                .iter()
+                .any(|reason| reason.contains("one basic block"))
+        );
+    }
+}

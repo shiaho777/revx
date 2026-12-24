@@ -75,7 +75,7 @@ pub(crate) fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<()> {
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
     let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if user_version >= 6 {
+    if user_version >= 7 {
         return Ok(());
     }
     if user_version < 5 {
@@ -296,8 +296,19 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_binary_imports_addr ON binary_imports(address);
         CREATE INDEX IF NOT EXISTS idx_binary_imports_binary ON binary_imports(binary_id, address);
+        CREATE TABLE IF NOT EXISTS investigations(
+            id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL,
+            goal TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            state_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_investigations_subject ON investigations(subject);
+        CREATE INDEX IF NOT EXISTS idx_investigations_updated ON investigations(updated_at);
         "#,
     )?;
-    conn.execute_batch("PRAGMA user_version = 6")?;
+    conn.execute_batch("PRAGMA user_version = 7")?;
     Ok(())
 }

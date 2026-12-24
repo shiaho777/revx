@@ -23,6 +23,7 @@ revx-core = { path = "../revx-core" }
 revx-dex = { path = "../revx-dex" }
 revx-loader = { path = "../revx-loader", default-features = false }
 revx-workspace = { path = "../revx-workspace", default-features = false, features = ["sqlite-bundled"] }
+revx-verify = { path = "../revx-verify" }
 
 [dev-dependencies]
 revx-testkit = { path = "../revx-testkit" }

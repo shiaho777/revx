@@ -812,6 +812,12 @@ pub(crate) fn mcp_tools_manifest() -> Vec<serde_json::Value> {
             }),
         ),
     ]
+    .into_iter()
+    .map(enrich_tool_manifest)
+    .chain(investigation_tools_manifest())
+    .chain(interprocedural_tools_manifest())
+    .chain(backend_tools_manifest())
+    .collect()
 }
 
 pub(crate) fn tool_manifest(
@@ -824,4 +830,445 @@ pub(crate) fn tool_manifest(
         "description": description,
         "inputSchema": input_schema,
     })
+}
+
+pub(crate) fn tool_supports_task(name: &str) -> bool {
+    matches!(
+        name,
+        "analysis_run"
+            | "object_pipeline"
+            | "investigation_run"
+            | "object_analyze_binary"
+            | "dex_decompile"
+    )
+}
+
+fn investigation_tools_manifest() -> Vec<serde_json::Value> {
+    vec![
+        enrich_tool_manifest(tool_manifest(
+            "investigation_start",
+            "Start or resume a persistent investigation state with a frontier seeded from function or binary candidates.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "goal": { "type": "string" },
+                    "investigation_id": { "type": ["string", "null"] },
+                    "restore_checkpoint_id": { "type": ["string", "null"] },
+                    "seed_targets": { "type": "array" }
+                }
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "investigation_next",
+            "Rank pending frontier targets by uncertainty x impact x evidence_gap / estimated token cost and return the top next actions.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "investigation_id": { "type": "string" },
+                    "limit": { "type": ["integer", "null"] }
+                },
+                "required": ["investigation_id"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "investigation_record",
+            "Record a visited target, token spend, discovered frontier children, and optional evidence-backed claim status.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "investigation_id": { "type": "string" },
+                    "target_key": { "type": ["string", "null"] },
+                    "tool_name": { "type": ["string", "null"] },
+                    "tokens_spent": { "type": ["integer", "null"] },
+                    "note": { "type": ["string", "null"] },
+                    "discovered": { "type": ["array", "null"] },
+                    "claim": { "type": ["object", "null"] },
+                    "outcome": { "type": ["string", "null"] }
+                },
+                "required": ["investigation_id"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "investigation_checkpoint",
+            "Create a named checkpoint of frontier, visits and claims, or restore an earlier checkpoint by id.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "investigation_id": { "type": "string" },
+                    "note": { "type": ["string", "null"] },
+                    "restore_checkpoint_id": { "type": ["string", "null"] }
+                },
+                "required": ["investigation_id"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "investigation_report",
+            "Render a deterministic investigation report from the persisted frontier, visits and claims, and save it as an artifact.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "investigation_id": { "type": "string" }
+                },
+                "required": ["investigation_id"]
+            }),
+        )),
+    ]
+}
+
+fn interprocedural_tools_manifest() -> Vec<serde_json::Value> {
+    vec![
+        enrich_tool_manifest(tool_manifest(
+            "function_summary",
+            "Summarize a function's direct callers/callees, indirect call sites, string references, stack summary, and unresolved-call flags.",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "call_targets",
+            "Return indirect call sites and candidate target sets. Resolved sites use analyzer references; unresolved sites expose a bounded address-taken over-approximation.",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": ["string", "null"] } }
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "dataflow_slice",
+            "Slice the static interprocedural reference graph forward or backward from an address, function, or string. Results are graph references, not runtime taint.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "address": { "type": ["integer", "null"] },
+                    "query": { "type": ["string", "null"] },
+                    "direction": { "type": ["string", "null"], "enum": ["backward", "forward", null] },
+                    "depth": { "type": ["integer", "null"] },
+                    "limit": { "type": ["integer", "null"] }
+                }
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "vtable_scan",
+            "Scan address-taken function pointers for contiguous 8-byte function-pointer tables that are vtable/struct candidates.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "min_entries": { "type": ["integer", "null"] },
+                    "limit": { "type": ["integer", "null"] }
+                }
+            }),
+        )),
+    ]
+}
+
+fn backend_tools_manifest() -> Vec<serde_json::Value> {
+    vec![
+        enrich_tool_manifest(tool_manifest(
+            "backend_list",
+            "List decompiler backends (native, optional Ghidra/IDA/Binary Ninja external adapters) and their availability.",
+            serde_json::json!({"type": "object", "properties": {}}),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "backend_decompile",
+            "Decompile a function through a selected backend and return canonical JSON with backend origin.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "backend": { "type": ["string", "null"] },
+                    "query": { "type": "string" }
+                },
+                "required": ["query"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "backend_compare",
+            "Decompile the same function through available backends, compare pseudocode and call-summary fields, and surface disagreements instead of auto-resolving them.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "backends": { "type": ["array", "null"], "items": { "type": "string" } }
+                },
+                "required": ["query"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "patch_diff",
+            "Match functions between two analyzed binaries, classify unchanged/modified/added/removed functions, and return deterministic candidate diffs.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "old": { "type": "string" },
+                    "new": { "type": "string" },
+                    "threshold": { "type": ["number", "null"] },
+                    "limit": { "type": ["integer", "null"] }
+                },
+                "required": ["old", "new"]
+            }),
+        )),
+        enrich_tool_manifest(tool_manifest(
+            "verify_function",
+            "Differentially execute a single-block integer function through an independent raw instruction interpreter and ReVX lifted SSA interpreter; return verified, mismatch, or unsupported and persist evidence.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "vectors": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "args": { "type": "array", "items": { "type": "integer" } },
+                                "expected": { "type": ["integer", "null"] }
+                            }
+                        }
+                    },
+                    "max_steps": { "type": ["integer", "null"] }
+                },
+                "required": ["query"]
+            }),
+        )),
+    ]
+}
+
+fn tool_is_read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "project_status"
+            | "object_search"
+            | "object_profile"
+            | "object_plugin_list"
+            | "binary_list"
+            | "analysis_status"
+            | "binary_survey"
+            | "function_search"
+            | "function_profile"
+            | "decompile_cache_status"
+            | "decompile_function"
+            | "disassemble_function"
+            | "xrefs_query"
+            | "callgraph_slice"
+            | "string_search"
+            | "search_bytes"
+            | "object_search_content"
+            | "artifact_read"
+            | "artifact_list"
+            | "evidence_pack"
+            | "evidence_graph"
+            | "analysis_brief"
+            | "ibc_status"
+            | "inspect_analysis_view"
+            | "list_unknowns"
+            | "tool_search"
+            | "response_page"
+            | "claim_validate"
+            | "investigation_next"
+            | "function_summary"
+            | "call_targets"
+            | "dataflow_slice"
+            | "vtable_scan"
+            | "backend_list"
+            | "backend_decompile"
+            | "backend_compare"
+            | "patch_diff"
+            | "verify_function"
+    )
+}
+
+fn tool_title(name: &str) -> String {
+    let mut title = String::new();
+    for part in name.split('_').filter(|part| !part.is_empty()) {
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            title.extend(first.to_uppercase());
+            title.push_str(chars.as_str());
+        }
+    }
+    title
+}
+
+fn enrich_tool_manifest(mut tool: serde_json::Value) -> serde_json::Value {
+    let Some(name) = tool.get("name").and_then(|value| value.as_str()) else {
+        return tool;
+    };
+    let name = name.to_string();
+    tool["title"] = serde_json::Value::String(tool_title(&name));
+    tool["annotations"] = serde_json::json!({
+        "readOnlyHint": tool_is_read_only(&name),
+        "destructiveHint": false,
+        "idempotentHint": tool_is_read_only(&name),
+        "openWorldHint": false,
+    });
+    tool["outputSchema"] = serde_json::json!({
+        "type": "object",
+        "additionalProperties": true
+    });
+    tool["execution"] = serde_json::json!({
+        "taskSupport": if tool_supports_task(&name) { "optional" } else { "forbidden" }
+    });
+    tool
+}
+
+fn meta_tool_search() -> serde_json::Value {
+    enrich_tool_manifest(tool_manifest(
+        "tool_search",
+        "Search the full ReVX capability catalog and return only matching tool schemas. Use this instead of loading every tool up front.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "limit": { "type": ["integer", "null"] },
+                "detail": {
+                    "type": ["string", "null"],
+                    "enum": ["name", "summary", "full", null]
+                }
+            },
+            "required": ["query"]
+        }),
+    ))
+}
+
+fn meta_tool_call() -> serde_json::Value {
+    enrich_tool_manifest(tool_manifest(
+        "tool_call",
+        "Invoke any ReVX capability discovered through tool_search. Use this for tools not listed in the core tool surface.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "arguments": { "type": ["object", "null"] }
+            },
+            "required": ["name"]
+        }),
+    ))
+}
+
+fn meta_response_page() -> serde_json::Value {
+    enrich_tool_manifest(tool_manifest(
+        "response_page",
+        "Read the next chunk of an oversized tool response that was budgeted by the server.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": ["integer", "null"] }
+            },
+            "required": ["cursor"]
+        }),
+    ))
+}
+
+fn meta_claim_validate() -> serde_json::Value {
+    enrich_tool_manifest(tool_manifest(
+        "claim_validate",
+        "Validate a claim against persisted evidence while grouping duplicate evidence by origin. A claim needs independent origins unless a dynamic verification source is present.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "claim": { "type": "string" },
+                "evidence_ids": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "required_origins": { "type": ["integer", "null"] }
+            },
+            "required": ["claim", "evidence_ids"]
+        }),
+    ))
+}
+
+pub(crate) fn mcp_core_tools_manifest() -> Vec<serde_json::Value> {
+    let full = mcp_tools_manifest();
+    let mut tools = Vec::new();
+    for name in ["project_open", "project_status", "artifact_read"] {
+        if let Some(tool) = full
+            .iter()
+            .find(|tool| tool.get("name").and_then(|value| value.as_str()) == Some(name))
+        {
+            tools.push(tool.clone());
+        }
+    }
+    tools.push(meta_tool_search());
+    tools.push(meta_tool_call());
+    tools.push(meta_response_page());
+    tools.push(meta_claim_validate());
+    tools
+}
+
+pub(crate) fn mcp_tools_manifest_for_profile(profile: &str) -> Vec<serde_json::Value> {
+    if profile.eq_ignore_ascii_case("full") {
+        mcp_tools_manifest()
+    } else {
+        mcp_core_tools_manifest()
+    }
+}
+
+pub(crate) fn tool_search_results(
+    query: &str,
+    limit: usize,
+    detail: &str,
+) -> Vec<serde_json::Value> {
+    let terms = query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|term| !term.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let limit = limit.clamp(1, 20);
+    let mut scored = Vec::new();
+    for tool in mcp_tools_manifest() {
+        let name = tool
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let description = tool
+            .get("description")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let props = tool
+            .get("inputSchema")
+            .and_then(|schema| schema.get("properties"))
+            .map(|value| value.to_string().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut score = 0i32;
+        for term in &terms {
+            if name == *term {
+                score += 8;
+            } else if name.contains(term) {
+                score += 4;
+            }
+            if description.contains(term) {
+                score += 2;
+            }
+            if props.contains(term) {
+                score += 1;
+            }
+        }
+        if score > 0 || terms.is_empty() {
+            scored.push((score, name, tool));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, tool)| match detail {
+            "name" => serde_json::json!({
+                "name": tool.get("name").cloned().unwrap_or_default(),
+                "description": tool.get("description").and_then(|value| value.as_str()).map(|text| text.chars().take(120).collect::<String>()).unwrap_or_default(),
+            }),
+            "summary" => serde_json::json!({
+                "name": tool.get("name").cloned().unwrap_or_default(),
+                "description": tool.get("description").cloned().unwrap_or_default(),
+            }),
+            _ => tool,
+        })
+        .collect()
 }
